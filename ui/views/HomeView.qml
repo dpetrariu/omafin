@@ -50,7 +50,12 @@ Item {
       if (!root) return
       root.loading = false
       root.error = error ? error.message : ""
-      if (!error) root.home = result
+      if (!error) {
+        root.home = result
+        // Rows came back, so the server is there: the sidebar's libraries
+        // and the Offline mark may still date from when it was not.
+        root.service.serverReached()
+      }
     })
   }
 

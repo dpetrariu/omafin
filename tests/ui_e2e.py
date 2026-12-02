@@ -610,6 +610,16 @@ def main():
         h.nav("go:home", 1.0)
         print("ok: Downloaded, offline details, local playback and sync")
 
+        # A server that was out of reach and came back: Try again on Home
+        # brings the rows, and with them the sidebar and the status bar.
+        control(down=1)
+        h.js("service.refreshServer()")
+        wait_for("out of reach", lambda: h.value("service.serverError") != "", 15)
+        control(down=0)
+        h.js("app.view().reload()")
+        wait_for("online again after Try again", lambda: h.value("service.online") is True, 8)
+        print("ok: Try again on Home clears Offline")
+
         # Settings, and the phone-width layout.
         h.key("settings", 1.0)
         assert h.value("!!hooks.settings.item")

@@ -45,6 +45,7 @@ STATE = {
     "versions": {},     # item id -> file version (a new version changes bytes and date)
     "throttle": 0,      # download bytes per second; 0 = as fast as it goes
     "dropAfter": 0,     # end the next download after this many bytes
+    "down": 0,          # 1 = out of reach: every request but the test hooks is dropped
     "downloads": [],    # each download request: item, range asked
 }
 MEDIA = {"dir": None}
@@ -438,7 +439,7 @@ class Handler(BaseHTTPRequestHandler):
                 "downloads": STATE["downloads"],
             })
         if path == "/_downloads" and method == "POST":
-            for key in ("throttle", "dropAfter"):
+            for key in ("throttle", "dropAfter", "down"):
                 if key in body:
                     STATE[key] = int(body[key])
             if "change" in body:
@@ -450,6 +451,11 @@ class Handler(BaseHTTPRequestHandler):
                     v["authorized"] = True
                     return self.send(200, True)
             return self.send(404, {"detail": "no such code"})
+
+        if STATE["down"]:
+            self.close_connection = True
+            self.connection.shutdown(2)
+            return
 
         # ------------------------------------------------ public
         if path == "/System/Info/Public":

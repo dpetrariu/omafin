@@ -237,6 +237,19 @@ Item {
   readonly property string route: overview && overview.route ? String(overview.route.route || "") : ""
   readonly property bool online: overview !== null && serverError === ""
 
+  // The overview is asked for once at start, so a server that was out of
+  // reach then has to be asked again: on a timer while the window is open,
+  // and as soon as any view gets an answer from it (serverReached).
+  Timer {
+    interval: 15000
+    repeat: true
+    running: root.windowOpen && root.ready && root.configured && !root.online
+    onTriggered: if (!root.serverLoading) root.refreshServer()
+  }
+  function serverReached() {
+    if (ready && configured && !online && !serverLoading) refreshServer()
+  }
+
   function refreshServer() {
     loadSettings(function() {
       if (!root.configured) {
