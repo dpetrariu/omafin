@@ -106,6 +106,12 @@ def main():
     try:
         h = Harness(binary, root, shots)
         wait_for("the window is up", lambda: h.ipc("ready") == "yes", 30)
+        # The plugin puts itself in the app launcher on start, in the person's
+        # data folder (here the sandboxed one), for installs that never ran install.sh.
+        xdg = os.path.join(root, "xdg")
+        wait_for("the launcher entry", lambda: os.path.isfile(os.path.join(xdg, "applications", "omafin.desktop")), 10)
+        assert os.path.isfile(os.path.join(xdg, "icons", "hicolor", "scalable", "apps", "omafin.svg"))
+        print("ok: launcher entry and icon installed on start")
         wait_for("the sign-in page", lambda: h.value("!!hooks.setup.item"), 10)
         time.sleep(0.5)
         h.shot("01-setup")

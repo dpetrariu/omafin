@@ -24,16 +24,8 @@ elif [[ -e "$install_path" || -L "$install_path" ]]; then
 else
   ln -s "$project_dir" "$install_path"
 fi
-apps="${XDG_DATA_HOME:-$HOME/.local/share}/applications"
-mkdir -p "$apps"
-install -m 644 "$project_dir/setup/omafin.desktop" "$apps/omafin.desktop"
-
-# The launcher icon, by name, from the user icon theme.
-icons="${XDG_DATA_HOME:-$HOME/.local/share}/icons/hicolor/scalable/apps"
-mkdir -p "$icons"
-install -m 644 "$project_dir/ui/assets/icon.svg" "$icons/omafin.svg"
-gtk-update-icon-cache -q -t "${icons%/scalable/apps}" 2>/dev/null || true
-update-desktop-database "$apps" 2>/dev/null || true
+# The launcher entry and its icon.
+"$project_dir/scripts/install-launcher.sh" >/dev/null
 omarchy-shell shell rescanPlugins
 # The rescan finishes in the background; wait until the shell knows the plugin.
 for _ in $(seq 1 20); do

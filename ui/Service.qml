@@ -128,6 +128,14 @@ Item {
     }
   }
 
+  // The launcher entry and its icon. The installer adds them, but a plugin
+  // added with `omarchy plugin add` never ran it, so every start makes sure
+  // they are there. The script writes only what is missing or out of date.
+  Process {
+    id: launcherInstaller
+    command: [root.pluginDir + "/scripts/install-launcher.sh"]
+  }
+
   readonly property alias backend: rustBackend
   Backend {
     id: rustBackend
@@ -341,6 +349,9 @@ Item {
   }
 
   // After the shell has handed over the manifest, which carries the version.
-  Component.onCompleted: Qt.callLater(function() { checkoutProbe.running = true })
+  Component.onCompleted: Qt.callLater(function() {
+    checkoutProbe.running = true
+    launcherInstaller.running = true
+  })
   Component.onDestruction: rustBackend.shutdown()
 }
