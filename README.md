@@ -29,6 +29,22 @@ Your [Jellyfin](https://jellyfin.org) films and shows in a native Omarchy window
 You need [Omarchy](https://omarchy.org) 4 or later and a Jellyfin server (10.9 or newer; tested against 12.2). mpv is optional (`sudo pacman -S mpv`).
 
 <!-- install:begin -->
+These lines install Omafin 0.1.6. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
+
+```bash
+curl -fsSL -o omafin-install.sh https://raw.githubusercontent.com/dpetrariu/omafin/853d96b63601b7adb6b853c8243675a7e7eda247/install.sh
+echo "480bd461dd5ecfa8cc42e1d8b122319d18753c8f39509b752e1582b9d1fd182d  omafin-install.sh" | sha256sum --check \
+  && OMAFIN_COMMIT=853d96b63601b7adb6b853c8243675a7e7eda247 bash omafin-install.sh
+```
+
+Prefer to look first? Clone that same commit and run the installer from the checkout, which then installs from that folder:
+
+```bash
+git clone https://github.com/dpetrariu/omafin.git
+cd omafin
+git checkout --detach 853d96b63601b7adb6b853c8243675a7e7eda247
+./install.sh
+```
 <!-- install:end -->
 
 The installer checks out that commit into `~/.local/share/omafin-plugin`, downloads the backend built for your machine (x86_64 or ARM), adds the plugin to Omarchy with its bar icon, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).
