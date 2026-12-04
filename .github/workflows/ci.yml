@@ -13,6 +13,10 @@ jobs:
     runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          # The launcher test replays earlier versions of the launcher files.
+          fetch-depth: 0
+          persist-credentials: false
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           toolchain: stable
@@ -32,5 +36,11 @@ jobs:
         run: python3 tests/downloads_e2e.py target/debug/omafin
       - name: UI logic
         run: node tests/ui_logic.js
+      - name: Launcher files
+        run: python3 tests/launcher_e2e.py
+      # 0 or 1 (installed or not); anything else means this version's
+      # backends are not pinned, and no installed plugin could start.
+      - name: The backends of this version are pinned
+        run: scripts/fetch-backend.sh --check || [ $? -eq 1 ]
       - name: Shell scripts parse
         run: for f in install.sh scripts/*.sh; do bash -n "$f"; done

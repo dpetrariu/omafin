@@ -1,5 +1,8 @@
 # The prebuilt backends of v0.1.6, as the Release workflow built them from tag v0.1.6 (43c8885).
-# scripts/fetch-backend.sh installs a download only if it matches a line here; scripts/release.sh
-# writes this file after each release.
+# For each machine: the release archive, and the binary inside it. scripts/fetch-backend.sh
+# installs a download only if both match, and uses an installed backend only if it matches
+# the binary's line. scripts/release.sh writes this file after each release.
 6b400c8dfcc0b685de4490e4e45cfdd75f5557c0ae028cfda96319ae175590d2  omafin-0.1.6-linux-aarch64.tar.gz
+6b88b8977093ee377b7e1a76c70ec2a22a4666bc38129a963048584f1ee174e8  omafin-0.1.6-linux-aarch64
 7eda6cb6ce4dec6c01b2757b22585a06898576a2279cf3c70edff14bfa6183e5  omafin-0.1.6-linux-x86_64.tar.gz
+3f2930a50dfebbb44f5399f3bcc7c6b614d70f709d0f42bdfb9532890db99f61  omafin-0.1.6-linux-x86_64

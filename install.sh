@@ -1,16 +1,23 @@
 #!/usr/bin/env bash
 # Install or update Omafin, the Jellyfin client for the Omarchy shell.
 #
-#   curl -fsSL https://raw.githubusercontent.com/dpetrariu/omafin/main/install.sh | bash
+# README.md gives the lines to run: they download this file from one exact
+# commit, compare it with its checksum, and only then run it with that commit in
+# OMAFIN_COMMIT. From a checkout: ./install.sh
 #
-# or, from a checkout: ./install.sh
+# It checks out the commit (the newest release's when none is named), installs
+# the backend built for it, links the plugin into Omarchy, enables it and
+# restarts the shell. Running it again updates.
 #
-# It gets the newest release (or updates to it), builds the backend, links the
-# plugin into Omarchy, enables it and restarts the shell. Running it again updates.
+# The backend is the prebuilt one, accepted only if it matches the checksums
+# committed in backend.sha256. Nothing is compiled and no package is installed
+# unless you ask for it with --build (or run it in a checkout whose backend
+# you built there before, with --build or make install).
 #
 # Options: --no-restart  leave the shell running (restart it yourself later)
-#          --build       compile the backend here instead of downloading it
-#          --prebuilt    download the backend even when run from a checkout
+#          --build       compile the backend here; installs a C compiler and Rust
+#                        if they are missing, which asks for your password
+#          --prebuilt    download the backend even in a checkout you build in
 # Environment: OMAFIN_DIR  where the code lives (default ~/.local/share/omafin-plugin)
 #              OMAFIN_COMMIT install this commit (full 40-character SHA) instead of the newest release
 set -euo pipefail
@@ -27,7 +34,7 @@ for arg in "$@"; do
     --no-restart) restart=false ;;
     --build) mode=build ;;
     --prebuilt) mode=prebuilt ;;
-    -h|--help) sed -n '2,17p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true; exit 0 ;;
+    -h|--help) sed -n '2,22p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null || true; exit 0 ;;
     *) echo "Unknown option: $arg" >&2; exit 2 ;;
   esac
 done
@@ -38,9 +45,10 @@ fail() { printf '\033[31merror:\033[0m %s\n' "$*" >&2; exit 1; }
 command -v omarchy >/dev/null || fail "Omafin is an Omarchy shell plugin; Omarchy 4 is required."
 command -v omarchy-shell >/dev/null || fail "This Omarchy has no shell plugins yet; update Omarchy (omarchy update) and run this again."
 
-# Run from inside a checkout: use it instead of cloning.
+# Run from inside a checkout: use it instead of cloning. Not when a commit was
+# named: then that commit is installed, wherever this file happens to lie.
 here=""
-if [[ -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
+if [[ -z "$commit" && -n "${BASH_SOURCE[0]:-}" && -f "${BASH_SOURCE[0]}" ]]; then
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   if [[ -f "$here/manifest.json" ]] && grep -q '"id": "dpetrariu.omafin"' "$here/manifest.json"; then
     dir="$here"
@@ -69,10 +77,7 @@ ensure_build_tools() {
   fi
 }
 
-if ! command -v git >/dev/null; then
-  say "Installing git (asks for your password)"
-  sudo pacman -S --needed --noconfirm git
-fi
+command -v git >/dev/null || fail "git is required (sudo pacman -S git)."
 
 # The newest release tag (vX.Y.Z) and the commit it points to, from the remote.
 newest_release() {
@@ -107,15 +112,14 @@ if [[ "$dir" != "$here" ]]; then
   git -C "$dir" checkout --quiet --detach "$commit"
 fi
 
-# A checkout someone is working in builds its own backend; an install
-# downloads the release built for its version, and builds only if that fails.
-[[ "$mode" == auto ]] && mode=$([[ "$dir" == "$here" ]] && echo build || echo prebuilt)
+# A checkout whose backend was built there (make install leaves a note beside
+# it) builds its own again. Everything else gets the release built for its version, checked
+# against backend.sha256. If that fails the install stops here: compiling
+# installs packages with sudo, so it happens only when asked for.
+[[ "$mode" == auto ]] && mode=$([[ "$dir" == "$here" && -f "$dir/bin/.built-here" ]] && echo build || echo prebuilt)
 if [[ "$mode" == prebuilt ]]; then
-  say "Downloading the backend"
-  if ! "$dir/scripts/fetch-backend.sh"; then
-    say "No download available; building it here instead"
-    mode=build
-  fi
+  say "Installing the backend"
+  "$dir/scripts/fetch-backend.sh" || fail "No prebuilt backend could be installed (see above). To compile it on this computer instead, run this again with --build."
 fi
 if [[ "$mode" == build ]]; then
   ensure_build_tools
@@ -136,6 +140,6 @@ cat <<EOF
 Omafin is installed. Click the film icon in the bar, then enter your Jellyfin
 address and sign in (Quick Connect or your user name and password).
 $($restart || echo "Restart the shell first: omarchy restart shell")
-Update later by running this installer again. Remove with:
+To update, run the install lines of the newest README. Remove with:
   $dir/scripts/uninstall.sh
 EOF

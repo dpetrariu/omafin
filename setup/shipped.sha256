@@ -1,0 +1,10 @@
+# Every version of the launcher files Omafin has shipped: the desktop entry and the icon (the
+# bar glyph ui/assets/icon.svg was installed as the icon before setup/omafin-app.svg existed).
+# scripts/install-launcher.sh updates or removes a file in the person's data folder only if it
+# wrote that file itself or the file is one of these, unchanged. Add a line whenever one of the
+# files changes; never remove one.
+bf6b48484980e64927db7ee84895f3320ed5d24389bf3216f70377b8780bb0de  setup/omafin.desktop
+26fd15dc279a761ed41a317f1f1e52d526da6bbbaa6c3ba89284769e67195ecd  setup/omafin.desktop
+a7cdc30ae1feb84988cc0f1134d4a0c39c197478bcee471e7867d4944c118b97  setup/omafin.desktop
+bace1bdc49f144a83f2d414adff76a3eaf1706ed6d0a0fb1093cf68debbabb23  setup/omafin-app.svg
+46ea2fe44c17dc40f92283f366d51b1aede2034c0991df2f924d5167e2d26a96  ui/assets/icon.svg

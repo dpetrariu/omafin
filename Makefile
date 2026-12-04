@@ -2,21 +2,24 @@
 CARGO ?= cargo
 BIN := bin/omafin
 
-.PHONY: build install link test test-rust test-backend test-downloads test-ui test-fetch lint clean
+.PHONY: build install link test test-rust test-backend test-downloads test-ui test-fetch test-install test-launcher lint clean
 
 build:
 	$(CARGO) build --release --locked
 
-# The plugin runs bin/omafin from its own folder.
+# The plugin runs bin/omafin from its own folder. A build made here is not
+# one of the releases pinned in backend.sha256, so its checksum is noted beside
+# it: the plugin runs a backend only if it is a pinned one or matches that note.
 install: build
 	mkdir -p bin
 	install -m 755 target/release/omafin $(BIN)
+	sha256sum < $(BIN) | cut -d' ' -f1 > bin/.built-here
 
 # Point Omarchy at this checkout and enable the plugin (bar widget, service, window).
 link: install
 	./scripts/link-plugin.sh
 
-test: test-rust test-backend test-downloads test-ui test-fetch lint
+test: test-rust test-backend test-downloads test-ui test-fetch test-install test-launcher lint
 
 test-rust:
 	$(CARGO) test --locked
@@ -43,6 +46,16 @@ test-ui:
 test-fetch:
 	$(CARGO) build --locked
 	python3 tests/fetch_e2e.py target/debug/omafin
+
+# install.sh as the README runs it, against a local stand-in for GitHub: no
+# build and no sudo unless asked. Also checks the README's install lines.
+test-install:
+	$(CARGO) build --locked
+	python3 tests/install_e2e.py target/debug/omafin
+
+# The launcher entry: written once, and never over a file that is not ours.
+test-launcher:
+	python3 tests/launcher_e2e.py
 
 lint:
 	@for f in $$(find ui -name '*.qml'); do /usr/lib/qt6/bin/qmllint -I /usr/lib/qt6/qml $$f >/dev/null 2>&1 || true; done

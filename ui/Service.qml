@@ -27,25 +27,39 @@ Item {
 
   // ---------------------------------------------------------------- backend
 
-  // The backend binary must match this plugin's version. A plugin installed
-  // with `omarchy plugin add` or updated with `omarchy plugin update` has no
-  // matching binary yet, so the release built for this version is downloaded
-  // and checked. A development checkout (one with a target/ folder) builds its
-  // own and is never overwritten.
+  // The plugin runs only a backend it can account for, and finds out without
+  // running it: scripts/fetch-backend.sh --check compares bin/omafin with the
+  // checksum committed in backend.sha256 for this version. A missing file, an
+  // older version or anything else is never executed; the pinned build is
+  // downloaded in its place. The one exception is a build made on this
+  // computer, which `make install` marks with its own checksum: that is the
+  // person's own, is asked for its version and never replaced. OMAFIN_BIN
+  // (tests, development) names a backend to run as it is.
+  //
+  // The same check runs again before the backend is restarted after a crash,
+  // so a file swapped in later is not run either.
   readonly property bool developmentBinary: !!Quickshell.env("OMAFIN_BIN")
   property string backendState: "checking"   // checking | downloading | ready | failed | outdated
   property string backendMessage: ""
   property string binaryVersion: ""
+  // bin/omafin is a build made on this computer (make install).
   property bool devCheckout: false
+  // Set once a download has finished, so a backend that still does not match
+  // afterwards is reported instead of downloaded again and again.
+  property bool justFetched: false
+  // The backend stopped and is due to start again once it has been checked.
+  property bool restartPending: false
   readonly property bool binaryChecked: backendState !== "checking"
   readonly property bool binaryPresent: backendState === "ready"
 
   function checkBinary() {
     backendState = "checking"
     binaryVersion = ""
-    // A Process whose program does not exist never reports an exit, so ask
-    // whether the file is there before running it.
-    existsProbe.running = true
+    // A Process whose program does not exist never reports an exit, so the
+    // override is looked for before it is run; the check script is run by
+    // bash, which is always there.
+    if (developmentBinary) existsProbe.running = true
+    else pinProbe.running = true
   }
 
   function fetchBinary() {
@@ -54,33 +68,79 @@ Item {
     fetcher.running = true
   }
 
-  Process {
-    id: checkoutProbe
-    command: ["test", "-d", root.pluginDir + "/target"]
-    onExited: function(code) {
-      root.devCheckout = code === 0
-      root.checkBinary()
+  // The backend may run: start it again if it was waiting for the check.
+  function backendChecked() {
+    if (!restartPending) return
+    restartPending = false
+    rustBackend.launch()
+  }
+
+  // scripts/fetch-backend.sh limits its own download to this many seconds
+  // (and to a size). The watchdog below is the outer guard: if the script is
+  // still running a little after that, it is stopped and the download fails.
+  readonly property int fetchMaxSeconds: {
+    var n = parseInt(Quickshell.env("OMAFIN_FETCH_MAX_SECONDS") || "", 10)
+    return n > 0 ? n : 300
+  }
+
+  Timer {
+    id: fetchWatchdog
+    interval: (root.fetchMaxSeconds + 15) * 1000
+    running: fetcher.running
+    onTriggered: {
+      root.backendMessage = "Downloading the backend took longer than " + root.fetchMaxSeconds + " seconds; giving up"
+      root.backendState = "failed"
+      fetcher.running = false
     }
   }
 
+  // Is bin/omafin the build pinned for this version (0), or one made here
+  // (2)? The script reads the file and compares checksums; it runs nothing.
   Process {
-    id: existsProbe
-    command: ["test", "-x", root.executable]
+    id: pinProbe
+    command: ["bash", root.pluginDir + "/scripts/fetch-backend.sh", "--check", root.version]
+    stderr: SplitParser {
+      onRead: data => root.backendMessage = String(data)
+    }
     onExited: function(code) {
+      var fetched = root.justFetched
+      root.justFetched = false
+      root.devCheckout = code === 2
       if (code === 0) {
+        root.binaryVersion = root.version
+        root.backendMessage = ""
+        root.backendState = "ready"
+        root.backendChecked()
+      } else if (code === 2) {
         versionProbe.running = true
-      } else if (root.developmentBinary) {
+      } else if (code !== 1) {
+        // No checksum for this version, or no build for this machine.
         root.backendState = "failed"
-        root.backendMessage = "OMAFIN_BIN does not exist: " + root.executable
-      } else if (root.devCheckout) {
+        if (!root.backendMessage) root.backendMessage = "The backend could not be checked (" + code + ")"
+      } else if (fetched) {
         root.backendState = "failed"
-        root.backendMessage = "Build the backend once: make install"
+        root.backendMessage = "The downloaded backend does not match the checksum in backend.sha256"
       } else {
         root.fetchBinary()
       }
     }
   }
 
+  // OMAFIN_BIN: is the file there at all?
+  Process {
+    id: existsProbe
+    command: ["test", "-x", root.executable]
+    onExited: function(code) {
+      if (code === 0) {
+        versionProbe.running = true
+      } else {
+        root.backendState = "failed"
+        root.backendMessage = "OMAFIN_BIN does not exist: " + root.executable
+      }
+    }
+  }
+
+  // A build made here, or OMAFIN_BIN: ask it for its version.
   Process {
     id: versionProbe
     command: [root.executable, "version"]
@@ -94,32 +154,29 @@ Item {
       if (root.developmentBinary) {
         root.backendState = code === 0 ? "ready" : "failed"
         root.backendMessage = code === 0 ? "" : "OMAFIN_BIN does not run: " + root.executable
-        return
-      }
-      if (code === 0 && root.binaryVersion === root.version) {
+      } else if (code === 0 && root.binaryVersion === root.version) {
+        root.backendMessage = ""
         root.backendState = "ready"
-        return
-      }
-      if (root.devCheckout) {
-        // A developer's own build: say so, never replace it.
+      } else {
+        // Say so, never replace it.
         root.backendState = code === 0 ? "outdated" : "failed"
         root.backendMessage = code === 0
-          ? "This checkout's backend is " + root.binaryVersion + " but the plugin is " + root.version + "; run make install"
-          : "Build the backend once: make install"
-        return
+          ? "The backend built here is " + root.binaryVersion + " but the plugin is " + root.version + "; run make install"
+          : "The backend built here does not run; build it again: make install"
       }
-      root.fetchBinary()
+      if (root.backendState !== "failed") root.backendChecked()
     }
   }
 
   Process {
     id: fetcher
-    command: [root.pluginDir + "/scripts/fetch-backend.sh", root.version]
+    command: ["bash", root.pluginDir + "/scripts/fetch-backend.sh", root.version]
     stderr: SplitParser {
       onRead: data => root.backendMessage = String(data)
     }
     onExited: function(code) {
       if (code === 0) {
+        root.justFetched = true
         root.checkBinary()
         return
       }
@@ -130,16 +187,24 @@ Item {
 
   // The launcher entry and its icon. The installer adds them, but a plugin
   // added with `omarchy plugin add` never ran it, so every start makes sure
-  // they are there. The script writes only what is missing or out of date.
+  // they are there. The script writes what is missing and brings up to date
+  // what Omafin itself wrote; a file of the person's own under one of those
+  // names, or one they edited, is left exactly as it is.
   Process {
     id: launcherInstaller
-    command: [root.pluginDir + "/scripts/install-launcher.sh"]
+    command: ["bash", root.pluginDir + "/scripts/install-launcher.sh"]
   }
 
   readonly property alias backend: rustBackend
   Backend {
     id: rustBackend
     executable: root.backendState === "ready" || root.backendState === "outdated" ? root.executable : ""
+    checkedRestarts: true
+    // The backend stopped. Check the file again before it is run again.
+    onRestartDue: {
+      root.restartPending = true
+      root.checkBinary()
+    }
     onNotification: function(method, params) {
       if (method === "server.changed") root.refreshServer()
       else if (method === "playback.changed") root.playbackChanged(params)
@@ -363,7 +428,7 @@ Item {
 
   // After the shell has handed over the manifest, which carries the version.
   Component.onCompleted: Qt.callLater(function() {
-    checkoutProbe.running = true
+    root.checkBinary()
     launcherInstaller.running = true
   })
   Component.onDestruction: rustBackend.shutdown()

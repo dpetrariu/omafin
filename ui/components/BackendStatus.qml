@@ -50,12 +50,13 @@ Rectangle {
       font.pixelSize: root.theme.small
     }
     TextButton {
-      visible: root.state_ === "failed" && !root.service.devCheckout
+      visible: root.state_ === "failed" && !root.service.devCheckout && !root.service.developmentBinary
       anchors.horizontalCenter: parent.horizontalCenter
       theme: root.theme
       text: "Try again"
       icon: "refresh"
-      onClicked: root.service.fetchBinary()
+      // Checks first, and downloads only if the pinned backend is not there.
+      onClicked: root.service.checkBinary()
     }
   }
 }

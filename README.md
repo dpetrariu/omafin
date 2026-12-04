@@ -28,13 +28,16 @@ Your [Jellyfin](https://jellyfin.org) films and shows in a native Omarchy window
 
 You need [Omarchy](https://omarchy.org) 4 or later and a Jellyfin server (10.9 or newer; tested against 12.2). mpv is optional (`sudo pacman -S mpv`).
 
-```bash
-curl -fsSL https://raw.githubusercontent.com/dpetrariu/omafin/main/install.sh | bash
-```
+<!-- install:begin -->
+<!-- install:end -->
 
-It downloads Omafin into `~/.local/share/omafin-plugin`, fetches the prebuilt backend for your machine (checked against the checksums committed in this repository), or builds it if none fits, adds the plugin to Omarchy with its bar icon, and restarts the shell. `--build` always builds from source. From a checkout, run `./install.sh` instead.
+The installer checks out that commit into `~/.local/share/omafin-plugin`, downloads the backend built for your machine (x86_64 or ARM), adds the plugin to Omarchy with its bar icon, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).
 
-With Omarchy's plugin manager instead, `omarchy plugin add https://github.com/dpetrariu/omafin.git --enable` works too: the first time the window opens, Omafin downloads its backend by itself. Either way Omafin adds its entry to the app launcher (and its icon) when the shell starts. After `omarchy plugin remove`, delete `~/.local/share/applications/omafin.desktop` by hand; `scripts/uninstall.sh` does it for you.
+With Omarchy's plugin manager instead, `omarchy plugin add https://github.com/dpetrariu/omafin.git --enable` works too: the first time the shell loads the plugin, Omafin downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked).
+
+On every start Omafin compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.)
+
+Either way Omafin adds its entry to the app launcher, and its icon, when the shell starts: `omafin.desktop` and `omafin.svg` under `~/.local/share`. If files of your own already have those names, or you edited the ones Omafin put there, they are left as they are: Omafin updates and removes only files it wrote that have not changed since. After `omarchy plugin remove`, delete the two by hand; `scripts/uninstall.sh` does it for you.
 
 ### First start
 
@@ -48,7 +51,7 @@ o.bind("SUPER + SHIFT + J", "Omafin", "omarchy shell shell toggle dpetrariu.omaf
 
 ### Update and uninstall
 
-Run the installer again to update to the newest release (`OMAFIN_COMMIT=<full commit SHA>` installs a specific commit instead). To remove it:
+To update, run the install lines again, taken from the newest README: each release has its own, naming its commit. If you installed with `omarchy plugin add`, use `omarchy plugin update dpetrariu.omafin`; the new backend is downloaded the next time the shell loads the plugin. To remove it:
 
 ```bash
 ~/.local/share/omafin-plugin/scripts/uninstall.sh          # keeps your settings

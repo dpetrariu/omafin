@@ -25,6 +25,14 @@ Item {
   // than this UI was written for is stopped rather than half-understood.
   readonly property int expectedApiVersion: 1
 
+  // With checkedRestarts, a backend that stopped is not started again here:
+  // restartDue() asks the owner to check the binary first and call launch().
+  property bool checkedRestarts: false
+  signal restartDue()
+  function launch() {
+    if (launchEnabled && !incompatible) child.running = true
+  }
+
   signal notification(string method, var params)
   signal requestFailed(string method, var error)
 
@@ -102,7 +110,10 @@ Item {
     id: restartTimer
     repeat: false
     interval: Math.min(30000, 1000 * Math.pow(2, Math.min(root.restarts, 5)))
-    onTriggered: if (root.launchEnabled) child.running = true
+    onTriggered: {
+      if (root.checkedRestarts) root.restartDue()
+      else root.launch()
+    }
   }
 
   Process {

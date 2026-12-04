@@ -24,7 +24,8 @@ elif [[ -e "$install_path" || -L "$install_path" ]]; then
 else
   ln -s "$project_dir" "$install_path"
 fi
-# The launcher entry and its icon.
+# The launcher entry and its icon. Files of the person's own under those names
+# are kept (the script names them).
 "$project_dir/scripts/install-launcher.sh" >/dev/null
 omarchy-shell shell rescanPlugins
 # The rescan finishes in the background; wait until the shell knows the plugin.

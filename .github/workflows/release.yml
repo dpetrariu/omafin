@@ -1,19 +1,24 @@
 name: Release
 
-# Pushing a tag vX.Y.Z builds the backend for each architecture and publishes
-# a GitHub release with the archives and their checksums. The plugin and
-# install.sh download from there, so nobody has to compile.
+# Pushing a tag build-vX.Y.Z builds the backend for each architecture and
+# attaches the archives and their checksums to a draft release vX.Y.Z.
+# scripts/release.sh then commits those checksums, puts the tag vX.Y.Z on that
+# commit and publishes the draft, so the release tag holds the checksums of its
+# own backends. The plugin and install.sh download from the published release,
+# so nobody has to compile.
 on:
   push:
-    tags: ["v*"]
+    tags: ["build-v*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing tag to (re)build, e.g. v0.1.0"
+        description: "Existing build tag to build again, e.g. build-v0.1.0"
         required: true
 
+# Nothing here may write to the repository except the job that creates the
+# draft release.
 permissions:
-  contents: write
+  contents: read
 
 env:
   TAG: ${{ github.event.inputs.tag || github.ref_name }}
@@ -34,10 +39,12 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
         with:
           ref: ${{ env.TAG }}
+          persist-credentials: false
 
       - name: Check the tag matches the versions in the code
         run: |
-          version="${TAG#v}"
+          [[ "$TAG" =~ ^build-v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "$TAG is not a build tag (build-vX.Y.Z)"; exit 1; }
+          version="${TAG#build-v}"
           grep -q "^version = \"$version\"" Cargo.toml || { echo "Cargo.toml is not $version"; exit 1; }
           grep -q "\"version\": \"$version\"" manifest.json || { echo "manifest.json is not $version"; exit 1; }
 
@@ -54,7 +61,7 @@ jobs:
 
       - name: Package
         run: |
-          version="${TAG#v}"
+          version="${TAG#build-v}"
           asset="omafin-$version-linux-${{ matrix.arch }}.tar.gz"
           ./target/release/omafin version | grep -q "^omafin $version "
           tar -czf "$asset" -C target/release omafin
@@ -73,6 +80,8 @@ jobs:
     name: Publish the release
     needs: build
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
@@ -87,15 +96,22 @@ jobs:
           sha256sum --check --strict SHA256SUMS
           cat SHA256SUMS
 
-      # A published release is never replaced: installs pin these archives by
-      # checksum (backend.sha256), so a fix ships as a new version.
-      - name: Create the release
+      # A release is never replaced, draft or published: installs pin these
+      # archives by checksum (backend.sha256), so a fix ships as a new version.
+      # The draft has no tag yet; scripts/release.sh creates vX.Y.Z on the
+      # commit that pins these archives and then publishes it.
+      - name: Create the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "$TAG is already published and is not replaced; release a new version instead" >&2
+          version="${TAG#build-v}"
+          # Listed, drafts included, so that a failed request stops the job
+          # here and is not taken for "no such release".
+          existing="$(gh api --paginate "repos/$GH_REPO/releases" --jq ".[] | select(.tag_name == \"v$version\") | .id")"
+          if [[ -n "$existing" ]]; then
+            echo "v$version already has a release and is not replaced; release a new version instead" >&2
             exit 1
           fi
-          gh release create "$TAG" dist/* --title "Omafin ${TAG#v}" --generate-notes --verify-tag
+          commit="$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)"
+          gh release create "v$version" dist/* --draft --target "$commit" --title "Omafin $version" --generate-notes
