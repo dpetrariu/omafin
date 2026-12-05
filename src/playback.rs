@@ -17,7 +17,7 @@ use tokio::sync::Mutex;
 use crate::app::App;
 use crate::error::{Error, Result};
 use crate::jellyfin::profile::{self, Player};
-use crate::jellyfin::{TICKS_PER_SECOND, require_id};
+use crate::jellyfin::{TICKS_PER_SECOND, require_id, valid_id};
 use crate::library::{self, str_param, user_id};
 use std::path::Path;
 
@@ -434,8 +434,7 @@ async fn prepare_local(app: &App, params: &Value, player: Player, entry: crate::
             s
         })
         .collect();
-    let segments: Vec<Value> = std::fs::read(Path::new(&entry.meta).join("segments.json"))
-        .ok()
+    let segments: Vec<Value> = crate::paths::read_small(&Path::new(&entry.meta).join("segments.json"), 1024 * 1024)
         .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
         .map(|v| segments_of(&v))
         .unwrap_or_default();
@@ -675,6 +674,9 @@ pub async fn play_in_mpv(app: &Arc<App>, params: &Value) -> Result<Value> {
         .arg("--idle=once")
         .arg("--force-window=immediate")
         .arg("--keep-open=no")
+        // Never hand a URL to yt-dlp: mpv would put it, the proxy's token
+        // included, on that program's command line when a stream fails to open.
+        .arg("--ytdl=no")
         .arg(format!("--input-ipc-server={}", socket.display()))
         .arg("--msg-level=all=warn");
     if pip {
@@ -701,8 +703,8 @@ pub async fn play_in_mpv(app: &Arc<App>, params: &Value) -> Result<Value> {
     *app.playback.mpv.lock().unwrap() = Some((session.clone(), stop_tx));
     let sub_url = external_sub.and_then(|s| {
         let index = s["index"].as_i64()?;
-        let item = prepared["item"]["id"].as_str()?.to_string();
-        let source = prepared["sourceId"].as_str()?.to_string();
+        let item = prepared["item"]["id"].as_str().filter(|i| valid_id(i))?.to_string();
+        let source = prepared["sourceId"].as_str().filter(|i| valid_id(i))?.to_string();
         let format = match s["codec"].as_str() {
             Some("ass") => "ass",
             Some("ssa") => "ssa",
@@ -741,8 +743,12 @@ fn mpv_socket(app: &App, session: &str) -> Result<PathBuf> {
     std::fs::create_dir_all(&dir)?;
     use std::os::unix::fs::PermissionsExt;
     std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700))?;
-    let name: String = session.chars().take(12).collect();
-    Ok(dir.join(format!("mpv-{name}.sock")))
+    // A name of this computer's own choosing, new for every play: what the
+    // server calls the session is not trusted to be there or to differ.
+    let _ = session;
+    let mut nonce = [0u8; 6];
+    getrandom::fill(&mut nonce).map_err(|e| Error::internal(e.to_string()))?;
+    Ok(dir.join(format!("mpv-{}.sock", hex::encode(nonce))))
 }
 
 /// An mpv option value in a `loadfile` options list: commas and quotes are

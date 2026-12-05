@@ -8,6 +8,10 @@ on:
     branches: [main]
   pull_request:
 
+# Nothing here writes to the repository.
+permissions:
+  contents: read
+
 jobs:
   test:
     runs-on: ubuntu-22.04
@@ -38,9 +42,17 @@ jobs:
         run: node tests/ui_logic.js
       - name: Launcher files
         run: python3 tests/launcher_e2e.py
-      # 0 or 1 (installed or not); anything else means this version's
-      # backends are not pinned, and no installed plugin could start.
+      # Both machines' builds, archive and binary; then the check itself: 0 or
+      # 1 (installed or not), anything else means no installed plugin could
+      # start.
       - name: The backends of this version are pinned
-        run: scripts/fetch-backend.sh --check || [ $? -eq 1 ]
+        run: |
+          version="$(sed -n 's/^ *"version": *"\([^"]*\)".*/\1/p' manifest.json | head -1)"
+          for arch in x86_64 aarch64; do
+            for file in "omafin-$version-linux-$arch" "omafin-$version-linux-$arch.tar.gz"; do
+              grep -Eq "^[0-9a-f]{64}  $file\$" backend.sha256 || { echo "backend.sha256 has no checksum for $file"; exit 1; }
+            done
+          done
+          scripts/fetch-backend.sh --check || [ $? -eq 1 ]
       - name: Shell scripts parse
         run: for f in install.sh scripts/*.sh; do bash -n "$f"; done

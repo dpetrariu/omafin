@@ -31,6 +31,7 @@ Item {
       width: parent.width
       wrapMode: Text.Wrap
       text: root.text
+      textFormat: Text.PlainText
       color: root.theme.foreground
       font.family: root.theme.font
       font.pixelSize: root.theme.small
@@ -40,6 +41,7 @@ Item {
       width: parent.width
       wrapMode: Text.Wrap
       text: root.detail
+      textFormat: Text.PlainText
       color: root.theme.dim
       font.family: root.theme.font
       font.pixelSize: root.theme.caption

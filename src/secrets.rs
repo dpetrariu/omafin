@@ -64,10 +64,11 @@ fn sandboxed() -> bool {
     std::env::var_os("OMAFIN_HOME").is_some()
 }
 
-pub async fn load(paths: &Paths) -> Option<String> {
+/// The saved session and where it was found: "keyring" or "file".
+pub async fn load(paths: &Paths) -> Option<(String, &'static str)> {
     let found = if sandboxed() { Ok(None) } else { lookup().await };
     match found {
-        Ok(Some(token)) => return Some(token),
+        Ok(Some(token)) => return Some((token, "keyring")),
         Ok(None) => {}
         Err(err) => eprintln!("omafin: {err}"),
     }
@@ -75,6 +76,7 @@ pub async fn load(paths: &Paths) -> Option<String> {
         .ok()
         .map(|text| clean_token(&text))
         .filter(|token| valid_token_shape(token))
+        .map(|token| (token, "file"))
 }
 
 pub async fn store(paths: &Paths, token: &str) -> Result<Storage> {

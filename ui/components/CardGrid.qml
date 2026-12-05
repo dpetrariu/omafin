@@ -135,7 +135,11 @@ Item {
 
     footer: Item {
       width: grid.width
-      height: root.loading ? root.theme.space(48) : 0
+      // Room for "Loading…" for as long as there is more to load, not only
+      // while loading: a height that followed `loading` moved the content,
+      // which asked for more, which set `loading` again while it was still
+      // being changed (a binding loop).
+      height: root.items.length < root.total ? root.theme.space(48) : 0
       Text {
         anchors.centerIn: parent
         visible: root.loading

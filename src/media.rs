@@ -18,6 +18,26 @@ use tokio::sync::Semaphore;
 use crate::jellyfin::{Jellyfin, valid_id};
 
 const MAX_HEAD: usize = 16 * 1024;
+/// Connections served at once. The port is open to every account on this
+/// computer and the token is checked only once a request has arrived, so
+/// what a stranger can hold open is bounded here, before anything is read.
+const MAX_CONNECTIONS: usize = 64;
+/// The whole request head must arrive within this, however it is paced.
+const HEAD_WITHIN: Duration = Duration::from_secs(3);
+/// The most a subtitle track may weigh.
+const SUBTITLE_MAX: usize = 16 * 1024 * 1024;
+/// How long a client may take to accept a piece of a small answer, and of a
+/// stream. A paused player stops reading and comes back, so a stream waits
+/// long, but not for ever.
+const WRITE_WITHIN: Duration = Duration::from_secs(60);
+const STREAM_WRITE_WITHIN: Duration = Duration::from_secs(2 * 60 * 60);
+/// How long the server may go quiet in the middle of a stream.
+const UPSTREAM_IDLE: Duration = Duration::from_secs(60);
+/// The most a picture kept in the cache may weigh, and how long it may take.
+const CACHED_MAX: usize = 32 * 1024 * 1024;
+const CACHED_WITHIN: Duration = Duration::from_secs(60);
+/// How long a request waits for one of the fetch slots.
+const SLOT_WITHIN: Duration = Duration::from_secs(60);
 
 pub struct Media {
     pub port: u16,
@@ -57,15 +77,28 @@ impl Media {
             downloads: std::sync::OnceLock::new(),
         });
         let server = media.clone();
+        let slots = Arc::new(Semaphore::new(MAX_CONNECTIONS));
         tokio::spawn(async move {
             loop {
-                let Ok((stream, peer)) = listener.accept().await else { continue };
+                // A place first, then the connection: past the limit, new
+                // connections wait in the kernel's queue instead of each
+                // taking a task and a descriptor here.
+                let Ok(slot) = slots.clone().acquire_owned().await else { return };
+                let (stream, peer) = match listener.accept().await {
+                    Ok(accepted) => accepted,
+                    Err(_) => {
+                        // Out of descriptors, most likely: wait, do not spin.
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        continue;
+                    }
+                };
                 if !peer.ip().is_loopback() {
                     continue;
                 }
                 let media = server.clone();
                 tokio::spawn(async move {
                     let _ = media.handle(stream).await;
+                    drop(slot);
                 });
             }
         });
@@ -79,8 +112,11 @@ impl Media {
     async fn handle(&self, mut stream: TcpStream) -> std::io::Result<()> {
         let mut head = Vec::with_capacity(1024);
         let mut buf = [0u8; 2048];
+        // One deadline for the whole head: a client that sends a byte now
+        // and then is not kept for as long as it likes.
+        let deadline = tokio::time::Instant::now() + HEAD_WITHIN;
         loop {
-            let n = tokio::time::timeout(Duration::from_secs(10), stream.read(&mut buf))
+            let n = tokio::time::timeout_at(deadline, stream.read(&mut buf))
                 .await
                 .map_err(|_| std::io::Error::other("timeout"))??;
             if n == 0 {
@@ -163,7 +199,9 @@ impl Media {
             touch(file);
             return respond_bytes(stream, &bytes, head_only).await;
         }
-        let permit = self.fetches.acquire().await;
+        let Ok(permit) = tokio::time::timeout(SLOT_WITHIN, self.fetches.acquire()).await else {
+            return respond_status(stream, 503, "Busy").await;
+        };
         // Another request may have filled the cache while this one waited.
         if let Ok(bytes) = tokio::fs::read(file).await {
             drop(permit);
@@ -173,14 +211,15 @@ impl Media {
             Ok(response) => response,
             Err(err) => {
                 drop(permit);
-                if let Some(bytes) = saved.and_then(|p| std::fs::read(p).ok()) {
+                if let Some(bytes) = saved.and_then(|p| crate::paths::read_small(&p, CACHED_MAX as u64)) {
                     return respond_bytes(stream, &bytes, head_only).await;
                 }
                 let code = if err.code == crate::error::NOT_FOUND { 404 } else { 502 };
                 return respond_status(stream, code, "Upstream").await;
             }
         };
-        let bytes = match response.bytes().await {
+        // Within a size and a time, with the slot held only that long.
+        let bytes = match crate::jellyfin::read_body(response, CACHED_MAX, CACHED_WITHIN).await {
             Ok(bytes) => bytes,
             Err(_) => {
                 drop(permit);
@@ -188,14 +227,13 @@ impl Media {
             }
         };
         drop(permit);
-        if !bytes.is_empty() {
-            if let Some(parent) = file.parent() {
-                let _ = tokio::fs::create_dir_all(parent).await;
-            }
-            let tmp = file.with_extension("part");
-            if tokio::fs::write(&tmp, &bytes).await.is_ok() {
-                let _ = tokio::fs::rename(&tmp, file).await;
-            }
+        // Only a picture is kept: a sign-in page some proxy answered with
+        // is passed on once, not cached. Through a new file of its own name
+        // that then takes the place, so two requests for one picture never
+        // share a half-written file and nothing is written through a link.
+        if sniff(&bytes) != "application/octet-stream" {
+            let (file, kept) = (file.to_path_buf(), bytes.clone());
+            let _ = tokio::task::spawn_blocking(move || crate::paths::write_private(&file, &kept)).await;
         }
         respond_bytes(stream, &bytes, head_only).await
     }
@@ -221,7 +259,10 @@ impl Media {
         if playlist {
             // Playlists name their segments with the token in the query;
             // the proxy adds it itself, so it is taken out on the way past.
-            let text = response.text().await.unwrap_or_default();
+            let text = match crate::jellyfin::read_body(response, 4 * 1024 * 1024, CACHED_WITHIN).await {
+                Ok(bytes) => String::from_utf8_lossy(&bytes).into_owned(),
+                Err(_) => return respond_status(stream, 502, "Upstream").await,
+            };
             let body = clean_playlist(&text);
             let head = format!(
                 "HTTP/1.1 {} {}\r\ncontent-type: application/vnd.apple.mpegurl\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
@@ -229,9 +270,29 @@ impl Media {
                 status.canonical_reason().unwrap_or("OK"),
                 body.len()
             );
-            stream.write_all(head.as_bytes()).await?;
+            send(stream, head.as_bytes(), WRITE_WITHIN).await?;
             if !head_only {
-                stream.write_all(body.as_bytes()).await?;
+                send(stream, body.as_bytes(), WRITE_WITHIN).await?;
+            }
+            return stream.shutdown().await;
+        }
+        if upstream.contains("/Subtitles/") {
+            // The window reads a subtitle track whole into memory: it comes
+            // through with a size and a time limit, never as an open stream.
+            let kind = response.headers().get("content-type").and_then(|v| v.to_str().ok()).filter(|v| !v.contains(['\r', '\n'])).unwrap_or("text/vtt").to_string();
+            let bytes = match crate::jellyfin::read_body(response, SUBTITLE_MAX, CACHED_WITHIN).await {
+                Ok(bytes) => bytes,
+                Err(_) => return respond_status(stream, 502, "Upstream").await,
+            };
+            let head = format!(
+                "HTTP/1.1 {} {}\r\ncontent-type: {kind}\r\ncontent-length: {}\r\ncache-control: no-store\r\nconnection: close\r\n\r\n",
+                status.as_u16(),
+                status.canonical_reason().unwrap_or("OK"),
+                bytes.len()
+            );
+            send(stream, head.as_bytes(), WRITE_WITHIN).await?;
+            if !head_only {
+                send(stream, &bytes, WRITE_WITHIN).await?;
             }
             return stream.shutdown().await;
         }
@@ -247,14 +308,29 @@ impl Media {
             head.push_str("accept-ranges: bytes\r\n");
         }
         head.push_str("cache-control: no-store\r\nconnection: close\r\n\r\n");
-        stream.write_all(head.as_bytes()).await?;
         if head_only {
+            send(stream, head.as_bytes(), WRITE_WITHIN).await?;
             return stream.shutdown().await;
         }
         let mut body = response.bytes_stream();
-        while let Some(chunk) = body.next().await {
+        // A playlist under a name and a type that are not a playlist's would
+        // reach the player uncleaned, free to send it to other addresses:
+        // the first bytes are looked at before anything is passed on.
+        let first = match tokio::time::timeout(UPSTREAM_IDLE, body.next()).await {
+            Ok(Some(Ok(chunk))) => Some(chunk),
+            Ok(None) => None,
+            _ => return respond_status(stream, 502, "Upstream").await,
+        };
+        if first.as_ref().is_some_and(|chunk| chunk.starts_with(b"#EXTM3U")) {
+            return respond_status(stream, 502, "Upstream").await;
+        }
+        send(stream, head.as_bytes(), WRITE_WITHIN).await?;
+        if let Some(chunk) = first {
+            send(stream, &chunk, STREAM_WRITE_WITHIN).await?;
+        }
+        while let Ok(Some(chunk)) = tokio::time::timeout(UPSTREAM_IDLE, body.next()).await {
             match chunk {
-                Ok(chunk) => stream.write_all(&chunk).await?,
+                Ok(chunk) => send(stream, &chunk, STREAM_WRITE_WITHIN).await?,
                 Err(_) => break,
             }
         }
@@ -436,9 +512,14 @@ fn mime_for(file: &str) -> &'static str {
 /// A file from disk, with Range, so players can seek in a downloaded film.
 async fn serve_file(stream: &mut TcpStream, path: &Path, mime: &str, range: Option<String>, head_only: bool) -> std::io::Result<()> {
     use tokio::io::AsyncSeekExt;
-    let mut file = match tokio::fs::File::open(path).await {
-        Ok(f) => f,
-        Err(_) => return respond_status(stream, 404, "Not Found").await,
+    // The listed file itself: not through a link, and never waiting on a pipe.
+    let opened = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path)
+    };
+    let mut file = match opened {
+        Ok(f) if f.metadata().is_ok_and(|m| m.file_type().is_file()) => tokio::fs::File::from_std(f),
+        _ => return respond_status(stream, 404, "Not Found").await,
     };
     let len = file.metadata().await?.len();
     let (start, end) = match range.as_deref().and_then(|r| r.strip_prefix("bytes=")).and_then(|r| r.split_once('-')) {
@@ -447,7 +528,7 @@ async fn serve_file(stream: &mut TcpStream, path: &Path, mime: &str, range: Opti
             let end = b.trim().parse::<u64>().ok().map(|e| e.min(len.saturating_sub(1))).unwrap_or(len.saturating_sub(1));
             if start >= len || start > end {
                 let head = format!("HTTP/1.1 416 Range Not Satisfiable\r\ncontent-range: bytes */{len}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-                stream.write_all(head.as_bytes()).await?;
+                send(stream, head.as_bytes(), WRITE_WITHIN).await?;
                 return stream.shutdown().await;
             }
             (start, end)
@@ -464,7 +545,7 @@ async fn serve_file(stream: &mut TcpStream, path: &Path, mime: &str, range: Opti
         head.push_str(&format!("content-range: bytes {start}-{end}/{len}\r\n"));
     }
     head.push_str("\r\n");
-    stream.write_all(head.as_bytes()).await?;
+    send(stream, head.as_bytes(), WRITE_WITHIN).await?;
     if head_only || count == 0 {
         return stream.shutdown().await;
     }
@@ -477,7 +558,7 @@ async fn serve_file(stream: &mut TcpStream, path: &Path, mime: &str, range: Opti
         if n == 0 {
             break;
         }
-        stream.write_all(&buf[..n]).await?;
+        send(stream, &buf[..n], STREAM_WRITE_WITHIN).await?;
         left -= n as u64;
     }
     stream.shutdown().await
@@ -492,6 +573,10 @@ fn clean_playlist(text: &str) -> String {
                 line.to_string()
             } else if line.starts_with('#') {
                 clean_uri_attributes(line)
+            } else if off_proxy(line.trim()) {
+                // A segment somewhere else: the player would fetch it
+                // directly, outside the proxy. Jellyfin's are all relative.
+                String::new()
             } else {
                 crate::playback::strip_token(line.trim())
             }
@@ -499,6 +584,20 @@ fn clean_playlist(text: &str) -> String {
         .collect::<Vec<_>>()
         .join("\n")
         + "\n"
+}
+
+/// Does this URI lead away from the folder the playlist came from: another
+/// host (`https://…`, `//host/…`), another scheme (`file:`, `data:`), or a
+/// path from the root? Only a relative one stays behind the proxy.
+fn off_proxy(uri: &str) -> bool {
+    if uri.starts_with('/') || uri.starts_with('\\') || uri.contains("://") {
+        return true;
+    }
+    let scheme = uri.split([':', '/', '?', '#']).next().unwrap_or("");
+    uri.len() > scheme.len()
+        && uri.as_bytes()[scheme.len()] == b':'
+        && scheme.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
+        && scheme.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '.' | '-'))
 }
 
 fn clean_uri_attributes(line: &str) -> String {
@@ -509,7 +608,9 @@ fn clean_uri_attributes(line: &str) -> String {
         out.push_str(before);
         match after.find('"') {
             Some(end) => {
-                out.push_str(&crate::playback::strip_token(&after[..end]));
+                if !off_proxy(&after[..end]) {
+                    out.push_str(&crate::playback::strip_token(&after[..end]));
+                }
                 rest = &after[end..];
             }
             None => {
@@ -541,8 +642,6 @@ fn sniff(bytes: &[u8]) -> &'static str {
         "image/webp"
     } else if bytes.starts_with(b"\x89PNG") {
         "image/png"
-    } else if bytes.starts_with(b"<svg") || bytes.starts_with(b"<?xml") {
-        "image/svg+xml"
     } else {
         "application/octet-stream"
     }
@@ -554,16 +653,22 @@ async fn respond_bytes(stream: &mut TcpStream, bytes: &[u8], head_only: bool) ->
         sniff(bytes),
         bytes.len()
     );
-    stream.write_all(head.as_bytes()).await?;
+    send(stream, head.as_bytes(), WRITE_WITHIN).await?;
     if !head_only {
-        stream.write_all(bytes).await?;
+        send(stream, bytes, WRITE_WITHIN).await?;
     }
     stream.shutdown().await
 }
 
+/// Write to the client, giving up if it does not take the bytes in time: a
+/// client that stops reading does not keep its connection, or the server's.
+async fn send(stream: &mut TcpStream, bytes: &[u8], within: Duration) -> std::io::Result<()> {
+    tokio::time::timeout(within, stream.write_all(bytes)).await.map_err(|_| std::io::Error::other("the client stopped reading"))?
+}
+
 async fn respond_status(stream: &mut TcpStream, code: u16, reason: &str) -> std::io::Result<()> {
     let head = format!("HTTP/1.1 {code} {reason}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n");
-    stream.write_all(head.as_bytes()).await?;
+    send(stream, head.as_bytes(), WRITE_WITHIN).await?;
     stream.shutdown().await
 }
 
@@ -623,6 +728,20 @@ mod tests {
         assert_eq!(clean_playlist(text), "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nmain.m3u8?DeviceId=a\n");
         let tag = "#EXT-X-MEDIA:TYPE=SUBTITLES,NAME=\"English\",URI=\"subs.m3u8?a=1&api_key=secret\",LANGUAGE=\"eng\"\n";
         assert_eq!(clean_playlist(tag), "#EXT-X-MEDIA:TYPE=SUBTITLES,NAME=\"English\",URI=\"subs.m3u8?a=1\",LANGUAGE=\"eng\"\n");
+    }
+
+    #[test]
+    fn playlists_keep_the_player_behind_the_proxy() {
+        // Anything that is not relative would be fetched from somewhere else.
+        for away in ["https://evil.example/seg.ts", "//evil.example/seg.ts", "file:/etc/passwd", "/Videos/x/main.ts", "data:text/plain,x", "\\\\host\\share"] {
+            assert!(off_proxy(away), "{away}");
+            assert_eq!(clean_playlist(&format!("#EXTM3U\n{away}\n")), "#EXTM3U\n\n", "{away}");
+            let tag = format!("#EXT-X-KEY:METHOD=AES-128,URI=\"{away}\"\n");
+            assert_eq!(clean_playlist(&tag), "#EXT-X-KEY:METHOD=AES-128,URI=\"\"\n", "{away}");
+        }
+        for here in ["hls1/main/0.ts?runtimeTicks=0&a=1:2", "main.m3u8", "0.ts", "sub/seg-1.vtt?t=12:30"] {
+            assert!(!off_proxy(here), "{here}");
+        }
     }
 
     #[test]

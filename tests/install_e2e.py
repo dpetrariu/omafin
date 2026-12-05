@@ -118,7 +118,7 @@ def main():
 
         def install(home, *args, script=None, **env):
             base = {k: v for k, v in os.environ.items() if not k.startswith((ENV + "_", "XDG_", "GIT_"))}
-            base.update(HOME=home, PATH=fakebin + os.pathsep + os.environ["PATH"], GIT_CONFIG_GLOBAL=gitconfig,
+            base.update(HOME=home, PATH=env.pop("PATH", fakebin + os.pathsep + os.environ["PATH"]), GIT_CONFIG_GLOBAL=gitconfig,
                         GIT_CONFIG_NOSYSTEM="1", XDG_DATA_HOME=os.path.join(home, "data"),
                         XDG_CONFIG_HOME=os.path.join(home, "config"), TMPDIR=os.path.join(home, "tmp"),
                         **{f"{ENV}_RELEASES_URL": url, f"{ENV}_FETCH_MAX_BYTES": str(1 << 30)}, **env)
@@ -186,6 +186,71 @@ def main():
         assert git(code, "rev-parse", "HEAD") == pinned and sha256(os.path.join(code, "bin", NAME)) == sha256(binary)
         assert "Building" not in done.stdout and not os.path.exists(os.path.join(checkout, "bin", NAME))
         print("ok: with a commit named, a checkout the installer lies in is left alone")
+
+        # An update that cannot finish leaves the installed plugin exactly as
+        # it was. The folder is linked into the shell, so a checkout moved to
+        # a commit whose backend then fails to arrive would be run as it is
+        # on the next restart: older code, or code without its backend.
+        home = os.path.join(work, "home-a")
+        code = os.path.join(home, "data", f"{NAME}-plugin")
+        before = (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME)))
+        tree = git(code, "status", "--porcelain")
+        # ...a commit without checksums for its backend:
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": unpinned})
+        assert done.returncode != 0 and "no checksum" in done.stderr, (done.stdout, done.stderr)
+        assert (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before, "a refused update moved the checkout"
+        # ...a commit that does not exist:
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": "0" * 40})
+        assert done.returncode != 0, done.stdout
+        assert (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before
+        # ...a release whose download fails (a newer commit pinning a backend
+        # the release does not serve), with the installed backend not the one
+        # it wants:
+        with open(os.path.join(origin, "backend.sha256"), "w") as f:
+            f.write("# pins nothing the release has\n" + "".join(
+                "1" * 64 + line[64:] + "\n" for line in pin.splitlines()))
+        git(origin, "commit", "--quiet", "-am", "pins a backend that is not there")
+        missing = git(origin, "rev-parse", "HEAD")
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": missing})
+        assert done.returncode != 0 and "Nothing was changed" in done.stderr, (done.stdout, done.stderr)
+        assert (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before, "a failed download moved the checkout"
+        assert git(code, "status", "--porcelain") == tree and "sudo" not in called
+        assert not [n for n in os.listdir(os.path.join(code, "bin")) if n.startswith(".new")]
+        git(origin, "reset", "--quiet", "--hard", pinned)
+        print("ok: an update that cannot finish leaves the installed commit and backend as they were")
+
+        # A checkout with a build of its own (make install's note beside the
+        # backend), and no tools to build with: running ./install.sh there
+        # asks for no password and installs no package. It used to take the
+        # note as a request to build, and reach for sudo. Only --build does.
+        home = os.path.join(work, "home-e")
+        checkout = os.path.join(home, "dev")
+        os.makedirs(home)
+        shutil.copytree(origin, checkout)
+        os.makedirs(os.path.join(checkout, "bin"))
+        shutil.copy(binary, os.path.join(checkout, "bin", NAME))
+        with open(os.path.join(checkout, "bin", ".built-here"), "w") as f:
+            f.write(sha256(binary) + "\n")
+        bare = os.path.join(work, "bare-path")
+        os.makedirs(bare)
+        for tool in ("bash", "sh", "env", "git", "sed", "awk", "grep", "cut", "head", "tail", "sort", "cat", "dirname", "basename",
+                     "sha256sum", "uname", "mktemp", "rm", "mkdir", "cp", "mv", "ln", "install", "tar", "readlink", "sleep",
+                     "seq", "stat", "rmdir", "flock", "cmp", "timeout", "curl", "printf", "pwd", "tr", "ls", "chmod", "test"):
+            found = shutil.which(tool)
+            if found:
+                os.symlink(found, os.path.join(bare, tool))
+        done, called = install(home, "--no-restart", script=os.path.join(checkout, "install.sh"), PATH=fakebin + os.pathsep + bare)
+        assert "sudo" not in called, f"a build nobody asked for reached for sudo: {called}"
+        assert done.returncode != 0 and "--build" in done.stderr, (done.returncode, done.stdout, done.stderr)
+        assert "Installing build tools" not in done.stdout and "Installing Rust" not in done.stdout, done.stdout
+        assert sha256(os.path.join(checkout, "bin", NAME)) == sha256(binary), "the checkout's own build was replaced"
+        # A note that does not match the backend is no note: the release is installed.
+        with open(os.path.join(checkout, "bin", ".built-here"), "w") as f:
+            f.write("0" * 64 + "\n")
+        done, called = install(home, "--no-restart", script=os.path.join(checkout, "install.sh"), PATH=fakebin + os.pathsep + bare)
+        assert done.returncode == 0 and "sudo" not in called and "Building" not in done.stdout, (done.stdout, done.stderr, called)
+        assert not os.path.exists(os.path.join(checkout, "bin", ".built-here"))
+        print("ok: a build marker alone never installs packages; only --build does")
 
         # Anything but a full commit SHA is refused before anything is fetched.
         home = os.path.join(work, "home-c")

@@ -32,8 +32,9 @@ impl App {
             let _ = settings.save(&paths);
         }
         let jellyfin = Arc::new(Jellyfin::new(settings.device_id.clone()));
-        let token = if settings.signed_in() { crate::secrets::load(&paths).await } else { None };
-        let token_storage = if token.is_some() { "keyring" } else { "" };
+        let loaded = if settings.signed_in() { crate::secrets::load(&paths).await } else { None };
+        let token_storage = loaded.as_ref().map_or("", |(_, storage)| storage);
+        let token = loaded.map(|(token, _)| token);
         jellyfin
             .configure(
                 settings.server_enabled.then(|| settings.server_url.clone()),

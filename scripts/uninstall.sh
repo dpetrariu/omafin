@@ -34,10 +34,13 @@ if $purge; then
     [[ "$(readlink -f "$folder")" == "$project_dir" ]] && continue
     rm -rf "$folder"
   done
-  if command -v secret-tool >/dev/null; then
-    secret-tool clear service omafin account access_token 2>/dev/null || true
+  echo "Removed Omafin, its settings and cache."
+  # The saved session: said to be gone only if the keyring could be reached.
+  if command -v secret-tool >/dev/null && secret-tool clear service omafin account access_token 2>/dev/null; then
+    echo "The saved session was removed from your keyring."
+  else
+    echo "The saved session may still be in your keyring (secret-tool is missing or the keyring is locked); remove it in your keyring manager."
   fi
-  echo "Removed Omafin, its settings, cache and saved session."
 else
   echo "Removed Omafin from Omarchy. Settings are kept in $config/omafin; run with --purge to delete them."
 fi

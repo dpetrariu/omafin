@@ -121,6 +121,56 @@ pub fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     result
 }
 
+/// A file that could not be read as what it should be (a hand edit gone
+/// wrong, one written by a newer version) is about to be replaced by a fresh
+/// one. Keep what it held under a second name first, `name.unreadable-<time>`,
+/// made only if that name is free. Returns the name it was kept under.
+pub fn keep_unreadable(path: &Path) -> Option<PathBuf> {
+    let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let name = path.file_name()?.to_str()?;
+    // Kept already (the same file has failed to load before): not again.
+    let bytes = fs::read(path).ok()?;
+    if let Ok(entries) = fs::read_dir(path.parent()?) {
+        for entry in entries.flatten() {
+            let is_copy = entry.file_name().to_str().is_some_and(|n| n.starts_with(&format!("{name}.unreadable-")));
+            if is_copy && fs::read(entry.path()).is_ok_and(|kept| kept == bytes) {
+                return Some(entry.path());
+            }
+        }
+    }
+    for n in 0..20 {
+        let kept = path.with_file_name(if n == 0 { format!("{name}.unreadable-{stamp}") } else { format!("{name}.unreadable-{stamp}-{n}") });
+        match fs::hard_link(path, &kept) {
+            Ok(()) => return Some(kept),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => {
+                // No links on this drive: a copy, into a file made only if the name is free.
+                match fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&kept) {
+                    Ok(mut file) => return file.write_all(&bytes).ok().map(|()| kept),
+                    Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(_) => return None,
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A small file read whole, with a limit: an ordinary file only, opened
+/// without following a link and without waiting on a pipe, and given up on
+/// (as if it were not there) when it holds more than `max` bytes. For
+/// files in folders other programs can write to, such as the downloads.
+pub fn read_small(path: &Path, max: u64) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let file = fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(path).ok()?;
+    if !file.metadata().ok()?.file_type().is_file() {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(max + 1).read_to_end(&mut bytes).ok()?;
+    (bytes.len() as u64 <= max).then_some(bytes)
+}
+
 /// Expand a leading `~/` the way a person typing a folder expects.
 pub fn expand_home(raw: &str) -> PathBuf {
     let trimmed = raw.trim();

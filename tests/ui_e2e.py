@@ -106,6 +106,12 @@ def main():
     try:
         h = Harness(binary, root, shots)
         wait_for("the window is up", lambda: h.ipc("ready") == "yes", 30)
+        # The shell lets any program call a function of the panel by name:
+        # only moving around is there, nothing that acts.
+        assert [h.ipc("panel", name) for name in ("open", "close", "navigate")] == ["function"] * 3
+        for name in ("runShortcut", "screenshot", "go", "toggleFavorite", "runSearch", "download", "startDownload", "trash", "copy", "viewerAction"):
+            assert h.ipc("panel", name) == "undefined", f"{name} can be called from outside"
+        print("ok: the panel offers open, close and navigate to other programs, nothing else")
         # The plugin puts itself in the app launcher on start, in the person's
         # data folder (here the sandboxed one), for installs that never ran install.sh.
         xdg = os.path.join(root, "xdg")

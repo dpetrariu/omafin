@@ -9,6 +9,9 @@ Item {
   id: root
 
   required property string executable
+  // What is run. The owner sets it to go through a script that checks the
+  // executable first; on its own this component runs the executable directly.
+  property var command: [executable, "serve"]
   property bool launchEnabled: executable !== ""
 
   readonly property bool ready: connected && info !== null
@@ -118,7 +121,7 @@ Item {
 
   Process {
     id: child
-    command: [root.executable, "serve"]
+    command: root.command
     running: root.launchEnabled && !root.incompatible
     stdinEnabled: true
     stdout: SplitParser {

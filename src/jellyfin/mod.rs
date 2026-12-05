@@ -14,6 +14,11 @@ use crate::error::{self, Error, Result};
 
 const PING_TIMEOUT: Duration = Duration::from_secs(4);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
+/// The most a JSON answer may weigh. A page of a large library is a few
+/// megabytes; a server that sends more than this is not answering a question.
+pub const JSON_MAX: usize = 16 * 1024 * 1024;
+/// The most that is read of an answer that only explains a failure.
+const ERROR_MAX: usize = 64 * 1024;
 pub const CLIENT: &str = "Omafin";
 
 #[derive(Debug, Clone, Default)]
@@ -49,6 +54,7 @@ impl Jellyfin {
             .user_agent(concat!("Omafin/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(8))
             .pool_idle_timeout(Duration::from_secs(60))
+            .redirect(same_host_redirects())
             .build()
             .expect("http client");
         Self {
@@ -133,7 +139,8 @@ impl Jellyfin {
         if !response.status().is_success() {
             return None;
         }
-        let value: Value = response.json().await.ok()?;
+        let bytes = read_body(response, 1024 * 1024, PING_TIMEOUT).await.ok()?;
+        let value: Value = serde_json::from_slice(&bytes).ok()?;
         value.get("Id").and_then(|v| v.as_str()).filter(|s| !s.is_empty())?;
         Some(value)
     }
@@ -215,7 +222,9 @@ impl Jellyfin {
     }
 
     /// A raw response for media, keeping the server's headers. `extra` carries
-    /// Range through unchanged.
+    /// Range through unchanged. The headers must arrive within the usual
+    /// time; the body is the caller's to read, and to bound: whole with
+    /// `read_body`, or as a stream with its own limits.
     pub async fn raw(&self, path: &str, extra: &[(&str, String)]) -> Result<reqwest::Response> {
         self.raw_with(Method::GET, path, extra).await
     }
@@ -231,11 +240,24 @@ impl Jellyfin {
         for (name, value) in extra {
             request = request.header(*name, value);
         }
-        match request.send().await {
+        // A text track is cut out of the file on its first request, which
+        // for a long film takes longer than any other answer.
+        let within = if path.contains("/Subtitles/") { REQUEST_TIMEOUT * 5 } else { REQUEST_TIMEOUT };
+        let sent = match tokio::time::timeout(within, request.send()).await {
+            Ok(sent) => sent,
+            Err(_) => {
+                self.reset_route().await;
+                return Err(Error::new(error::NETWORK, "The Jellyfin server took too long to answer"));
+            }
+        };
+        match sent {
             Ok(response) if response.status().is_success() || response.status() == StatusCode::NOT_MODIFIED => {
                 Ok(response)
             }
-            Ok(response) => Err(status_error(response.status(), &response.text().await.unwrap_or_default())),
+            Ok(response) => {
+                let status = response.status();
+                Err(status_error(status, &error_text(response).await))
+            }
             Err(err) => {
                 self.reset_route().await;
                 Err(network_error(&err))
@@ -259,6 +281,22 @@ impl Jellyfin {
     }
 }
 
+/// Redirects are followed only on the host that was asked (and from http to
+/// https there). A server, or whoever sits on the way to an http address,
+/// cannot send a request, or the body of a sign-in, to another machine.
+fn same_host_redirects() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 5 {
+            return attempt.error("too many redirects");
+        }
+        let Some(from) = attempt.previous().last() else { return attempt.stop() };
+        let to = attempt.url();
+        let same_place = from.host_str() == to.host_str() && from.port_or_known_default() == to.port_or_known_default() && from.scheme() == to.scheme();
+        let upgrade = from.host_str() == to.host_str() && from.scheme() == "http" && to.scheme() == "https";
+        if same_place || upgrade { attempt.follow() } else { attempt.stop() }
+    })
+}
+
 fn device_name() -> String {
     let host = std::fs::read_to_string("/etc/hostname").unwrap_or_default();
     let host = host.trim();
@@ -270,16 +308,62 @@ fn header_safe(text: &str) -> String {
     text.chars().filter(|c| *c != '"' && *c != '\\' && !c.is_control()).take(120).collect()
 }
 
+/// A response's body, whole, but never more than `max` bytes of it and never
+/// for longer than `within`: a server that sends without end, or a byte at a
+/// time, is cut off instead of filling memory or holding the caller. What
+/// the server says about the length is checked first, then every piece as it
+/// arrives, because the header can be absent or untrue.
+pub async fn read_body(mut response: reqwest::Response, max: usize, within: Duration) -> Result<Vec<u8>> {
+    let too_large = || Error::new(error::SERVER, "Jellyfin sent more than Omafin accepts for this");
+    if response.content_length().is_some_and(|n| n > max as u64) {
+        return Err(too_large());
+    }
+    let read = async {
+        let mut body = Vec::new();
+        while let Some(chunk) = response.chunk().await.map_err(|e| network_error(&e))? {
+            if body.len() + chunk.len() > max {
+                return Err(too_large());
+            }
+            body.extend_from_slice(&chunk);
+        }
+        Ok(body)
+    };
+    match tokio::time::timeout(within, read).await {
+        Ok(body) => body,
+        Err(_) => Err(Error::new(error::NETWORK, "The Jellyfin server took too long to answer")),
+    }
+}
+
+/// The start of a failure's body, for its message. Never the whole of a
+/// large one, and never waited for long.
+async fn error_text(response: reqwest::Response) -> String {
+    let mut response = response;
+    let read = async {
+        let mut body = Vec::new();
+        while body.len() < ERROR_MAX {
+            match response.chunk().await {
+                Ok(Some(chunk)) => body.extend_from_slice(&chunk[..chunk.len().min(ERROR_MAX - body.len())]),
+                _ => break,
+            }
+        }
+        body
+    };
+    let body = tokio::time::timeout(Duration::from_secs(10), read).await.unwrap_or_default();
+    String::from_utf8_lossy(&body).into_owned()
+}
+
 pub async fn read_json(response: reqwest::Response) -> Result<Value> {
     let status = response.status();
-    let text = response.text().await.map_err(|e| network_error(&e))?;
     if !status.is_success() {
-        return Err(status_error(status, &text));
+        return Err(status_error(status, &error_text(response).await));
     }
-    if text.trim().is_empty() {
+    // The request carries its own deadline (connecting through the last
+    // byte of the body); this one is a second, outer guard.
+    let bytes = read_body(response, JSON_MAX, REQUEST_TIMEOUT).await?;
+    if bytes.iter().all(|b| b.is_ascii_whitespace()) {
         return Ok(Value::Null);
     }
-    serde_json::from_str(&text).map_err(|_| Error::new(error::SERVER, "Jellyfin sent a response Omafin could not read"))
+    serde_json::from_slice(&bytes).map_err(|_| Error::new(error::SERVER, "Jellyfin sent a response Omafin could not read"))
 }
 
 fn server_message(body: &str) -> Option<String> {

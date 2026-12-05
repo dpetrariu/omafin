@@ -170,6 +170,7 @@ Item {
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
             text: root.code !== "" ? root.code.split("").join(" ") : "…"
+            textFormat: Text.PlainText
             color: root.theme.foreground
             font.family: root.theme.font
             font.pixelSize: root.theme.display * 1.4

@@ -44,6 +44,8 @@ STATE = {
     "playbackInfo": [], # what each PlaybackInfo asked for
     "versions": {},     # item id -> file version (a new version changes bytes and date)
     "throttle": 0,      # download bytes per second; 0 = as fast as it goes
+    "oversend": 0,      # a download sends this many bytes more than the file holds, without saying how many
+    "bigImage": 0,      # every picture weighs this many bytes
     "dropAfter": 0,     # end the next download after this many bytes
     "down": 0,          # 1 = out of reach: every request but the test hooks is dropped
     "downloads": [],    # each download request: item, range asked
@@ -439,7 +441,7 @@ class Handler(BaseHTTPRequestHandler):
                 "downloads": STATE["downloads"],
             })
         if path == "/_downloads" and method == "POST":
-            for key in ("throttle", "dropAfter", "down"):
+            for key in ("throttle", "dropAfter", "down", "oversend", "bigImage"):
                 if key in body:
                     STATE[key] = int(body[key])
             if "change" in body:
@@ -492,6 +494,18 @@ class Handler(BaseHTTPRequestHandler):
             item = STATE["items"].get(m.group(1))
             if not item:
                 return self.send(404, b"", "text/plain")
+            if STATE["bigImage"]:
+                # No length given: only reading it shows how large it is.
+                self.send_response(200)
+                self.send_header("Content-Type", "image/jpeg")
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.close_connection = True
+                try:
+                    self.wfile.write(b"\xff\xd8\xff" + b"\0" * STATE["bigImage"])
+                except (BrokenPipeError, ConnectionResetError):
+                    pass
+                return
             picture = PICTURES.get((m.group(1), m.group(2)))
             if picture:
                 return self.send(200, open(picture, "rb").read(), "image/jpeg")
@@ -750,9 +764,17 @@ class Handler(BaseHTTPRequestHandler):
             if start >= len(data):
                 return self.send(416, b"", "text/plain", {"Content-Range": "bytes */%d" % len(data)})
         body = data[start:]
+        with LOCK:
+            oversend = STATE["oversend"]
         self.send_response(206 if m else 200)
         self.send_header("Content-Type", "video/mp4")
-        self.send_header("Content-Length", str(len(body)))
+        if oversend:
+            # A server that keeps sending: no length given, and more than the file.
+            body += b"\0" * oversend
+            self.send_header("Connection", "close")
+            self.close_connection = True
+        else:
+            self.send_header("Content-Length", str(len(body)))
         if m:
             self.send_header("Content-Range", "bytes %d-%d/%d" % (start, len(data) - 1, len(data)))
         self.send_header("Accept-Ranges", "bytes")

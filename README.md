@@ -47,17 +47,17 @@ git checkout --detach 853d96b63601b7adb6b853c8243675a7e7eda247
 ```
 <!-- install:end -->
 
-The installer checks out that commit into `~/.local/share/omafin-plugin`, downloads the backend built for your machine (x86_64 or ARM), adds the plugin to Omarchy with its bar icon, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password).
+The installer checks out that commit into `~/.local/share/omafin-plugin`, downloads the backend built for your machine (x86_64 or ARM), adds the plugin to Omarchy with its bar icon, and restarts the shell. The backend is used only if it matches the checksums committed in this repository, both the archive's and the binary's inside it; if none can be installed, the installer stops and says so, and an update that stops this way leaves the version you had exactly as it was. Nothing is compiled and no package is installed unless you run it with `--build`, which builds the backend from source and installs a C compiler and Rust if they are missing (pacman then asks for your password). The one case apart: `./install.sh` run inside a checkout whose backend you built there yourself builds it again, with the tools already on the computer and without installing any.
 
 With Omarchy's plugin manager instead, `omarchy plugin add https://github.com/dpetrariu/omafin.git --enable` works too: the first time the shell loads the plugin, Omafin downloads its backend by itself (at most 64 MiB and five minutes; anything larger or slower is dropped before it is checked).
 
-On every start Omafin compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.)
+On every start Omafin compares its backend with the committed checksum before running it. A backend that does not match, whether an older version or a file from somewhere else, is not run; the pinned build is downloaded in its place. (The one exception is a backend you built on this computer, with `install.sh --build` or `make install`: that is noted as your own build and runs as it is.) The check has to succeed to count: if the checksums cannot be read or compared, nothing is run.
 
 Either way Omafin adds its entry to the app launcher, and its icon, when the shell starts: `omafin.desktop` and `omafin.svg` under `~/.local/share`. If files of your own already have those names, or you edited the ones Omafin put there, they are left as they are: Omafin updates and removes only files it wrote that have not changed since. After `omarchy plugin remove`, delete the two by hand; `scripts/uninstall.sh` does it for you.
 
 ### First start
 
-Click the film icon in the bar and enter your Jellyfin address (for example `http://192.168.1.10:8096`). If the server has **Quick Connect** on, Omafin shows a six-digit code: in Jellyfin on your phone or in a browser, open your profile → **Quick Connect** and enter it. Otherwise, sign in with your user name and password. The session is kept in your keyring; your password is not stored.
+Click the film icon in the bar and enter your Jellyfin address (for example `http://192.168.1.10:8096`). If the server has **Quick Connect** on, Omafin shows a six-digit code: in Jellyfin on your phone or in a browser, open your profile → **Quick Connect** and enter it. Otherwise, sign in with your user name and password. The session is kept in your keyring (on a computer without one, in a file only you can read under `~/.config/omafin`); your password is not stored.
 
 To open Omafin from the keyboard, add a binding to `~/.config/hypr/bindings.lua`:
 

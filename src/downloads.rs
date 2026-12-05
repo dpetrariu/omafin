@@ -34,6 +34,23 @@ const PROGRESS_EVERY: Duration = Duration::from_millis(400);
 const SAVE_EVERY: Duration = Duration::from_secs(5);
 /// Names tried after the first one is taken: "Title [tag]", "Title [tag] (2)", …
 const FALLBACKS: usize = 50;
+/// Free space is looked at again each time this much has been written (and
+/// at every progress tick), not only before the first byte.
+const SPACE_CHECK_EVERY: u64 = 32 * 1024 * 1024;
+/// A download pauses when less than this would be left free.
+const SPACE_FLOOR: u64 = SPARE / 4;
+/// The most one picture or one subtitle track saved beside a download may
+/// weigh, how long one may take, and the most all of a download's extras
+/// may weigh together.
+const EXTRA_MAX: usize = 16 * 1024 * 1024;
+const EXTRA_WITHIN: Duration = Duration::from_secs(60);
+const EXTRAS_TOTAL: u64 = 128 * 1024 * 1024;
+/// The most the details kept for one film, episode or show may weigh.
+const ITEM_JSON_MAX: usize = 4 * 1024 * 1024;
+/// Subtitle tracks saved for one title; the count is the server's to say.
+const SUBTITLES_MAX: usize = 64;
+/// All of a download's metadata, start to end.
+const METADATA_WITHIN: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -79,12 +96,23 @@ pub struct Entry {
     /// only counts as deleted while that disk is still there: an unplugged
     /// drive makes its folders vanish too, and must not forget downloads.
     pub device: u64,
+    /// The partial file this download made (st_dev, st_ino), noted when it
+    /// was created exclusively. Only that very file is written to, resumed
+    /// or removed: a `.part` of the same name that is another file is
+    /// someone's. Zero: none made yet.
+    pub part_device: u64,
+    pub part_inode: u64,
     #[serde(skip)]
     pub speed: f64,
     #[serde(skip)]
     pub retry_at: Option<u64>,
     #[serde(skip)]
     pub attempts: u32,
+    /// Times the download had to start over from nothing (the file changed
+    /// on the server, or came out larger than announced). Progress does not
+    /// reset it: a server that keeps doing this is given up on.
+    #[serde(skip)]
+    pub restarts: u32,
 }
 
 impl Default for Entry {
@@ -107,9 +135,12 @@ impl Default for Entry {
             meta_saved: false,
             pending: Value::Null,
             device: 0,
+            part_device: 0,
+            part_inode: 0,
             speed: 0.0,
             retry_at: None,
             attempts: 0,
+            restarts: 0,
         }
     }
 }
@@ -162,17 +193,27 @@ fn now() -> u64 {
 
 impl Downloads {
     pub fn load(index: PathBuf) -> Arc<Self> {
-        let mut entries: Vec<Entry> = std::fs::read(&index)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-            .unwrap_or_default();
+        // A list that is there but cannot be read (a hand edit, a newer
+        // version's) is about to be replaced by an empty one: it is kept
+        // beside it first, so the downloads it names are not simply forgotten.
+        let mut entries: Vec<Entry> = match std::fs::read(&index) {
+            Ok(bytes) => serde_json::from_slice(&bytes).unwrap_or_else(|err| {
+                let kept = crate::paths::keep_unreadable(&index);
+                eprintln!(
+                    "omafin: the downloads list could not be read ({err}){}",
+                    kept.map(|k| format!("; it is kept as {}", k.display())).unwrap_or_default()
+                );
+                Vec::new()
+            }),
+            Err(_) => Vec::new(),
+        };
         for e in entries.iter_mut() {
             // Whatever was running when the backend stopped carries on.
             if e.state == State::Downloading {
                 e.state = State::Queued;
             }
             if e.unfinished() {
-                e.bytes = std::fs::metadata(e.part()).map(|m| m.len()).unwrap_or(0);
+                e.bytes = std::fs::symlink_metadata(e.part()).ok().filter(|m| m.file_type().is_file()).map(|m| m.len()).unwrap_or(0);
             }
         }
         entries.retain(|e| valid_id(&e.id) && !e.folder.is_empty() && !e.file.is_empty());
@@ -318,6 +359,9 @@ pub fn clean_name(raw: &str) -> String {
         let c = match c {
             '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => ' ',
             c if c.is_control() => ' ',
+            // Marks that reorder or hide text (right-to-left overrides,
+            // zero-width characters): a name reads as what it is.
+            '\u{061C}' | '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{2069}' | '\u{FEFF}' => continue,
             c => c,
         };
         if c == ' ' && out.ends_with(' ') {
@@ -325,7 +369,15 @@ pub fn clean_name(raw: &str) -> String {
         }
         out.push(c);
     }
-    let trimmed: String = out.trim().trim_start_matches('.').trim().chars().take(120).collect();
+    // At most 120 bytes, cut between characters: a name holds 255 bytes, and
+    // an extension, ".part" and a fallback tag still have to fit.
+    // No leading dots, however they are spaced: never a hidden name.
+    let whole = out.trim_start_matches(['.', ' ']).trim_end();
+    let mut end = whole.len().min(120);
+    while !whole.is_char_boundary(end) {
+        end -= 1;
+    }
+    let trimmed = whole[..end].to_string();
     let trimmed = trimmed.trim_end_matches(['.', ' ']).to_string();
     if trimmed.is_empty() { "Untitled".into() } else { trimmed }
 }
@@ -521,7 +573,7 @@ impl Downloads {
 }
 
 fn read_json(path: &Path) -> Option<Value> {
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    serde_json::from_slice(&crate::paths::read_small(path, ITEM_JSON_MAX as u64)?).ok()
 }
 
 /// Downloaded episodes of a show, in order.
@@ -751,11 +803,11 @@ pub async fn add_season(app: &App, params: &Value) -> Result<Value> {
                 continue;
             }
         }
-        needed += e.pointer("/MediaSources/0/Size").and_then(|v| v.as_u64()).unwrap_or(0);
+        needed = needed.saturating_add(e.pointer("/MediaSources/0/Size").and_then(|v| v.as_u64()).unwrap_or(0));
         wanted.push(id.to_string());
     }
     let free = free_space(&root(app)).unwrap_or(u64::MAX);
-    if needed + SPARE > free {
+    if needed.saturating_add(SPARE) > free {
         return Err(Error::invalid(format!(
             "This season needs {} and {} is free",
             bytes_text(needed),
@@ -787,6 +839,7 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
             e.error.clear();
             e.retry_at = None;
             e.attempts = 0;
+            e.restarts = 0;
             e.clone()
         });
         app.downloads.save();
@@ -814,7 +867,7 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
     let root = root(app);
     if season_checked == 0 {
         let free = free_space(&root).unwrap_or(u64::MAX);
-        if size + SPARE > free {
+        if size.saturating_add(SPARE) > free {
             return Err(Error::invalid(format!("This needs {} and {} is free", bytes_text(size), bytes_text(free))));
         }
     }
@@ -828,8 +881,25 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
     // download folder can be a library of the person's own, whose files
     // Omafin must never replace or trash. A fallback name is checked the same
     // way as the first one: "Title [tag]" can be the person's too.
+    //
+    // The name is then reserved on disk before the lock is let go, by making
+    // something there that only succeeds if nothing was: the film's folder,
+    // or the episode's `.part` file and metadata folder. A name that is
+    // taken at that moment, by anything, is passed over for the next one, so
+    // two downloads, or a download and somebody's own file, can never end up
+    // writing the same file.
+    let mut reserved: Option<(u64, u64)> = None;
+    // Held until the entry is in the list, so the name reserved and the
+    // entry that owns it appear together.
+    let mut entries = app.downloads.entries.lock().unwrap();
     {
-        let entries = app.downloads.entries.lock().unwrap();
+        // Asked for twice at once: the first to get here made the entry.
+        if let Some(existing) = entries.iter().find(|e| e.id == id) {
+            return Ok(existing.clone());
+        }
+        if root.starts_with(app.paths.default_downloads()) || !matches!(root.try_exists(), Ok(true)) {
+            make_root(&root).map_err(|e| Error::invalid(format!("Could not make the folder {}: {e}", root.display())))?;
+        }
         let tag = &id[..8];
         let taken = |p: &Path| !matches!(p.try_exists(), Ok(false));
         let fallbacks = std::iter::once(String::new()).chain((1..=FALLBACKS).map(|n| if n == 1 { format!(" [{tag}]") } else { format!(" [{tag}] ({n})") }));
@@ -840,9 +910,17 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
                 let try_file = format!("{stem}{suffix}.{ext}");
                 let try_meta = meta.with_file_name(format!("{stem}{suffix}"));
                 let on_disk = taken(&folder.join(&try_file)) || taken(&folder.join(format!("{try_file}.part"))) || taken(&try_meta);
-                if !on_disk && !entries.iter().any(|e| e.id != id && e.folder == folder.to_string_lossy() && e.file == try_file) {
-                    (file, meta, free) = (try_file, try_meta, true);
-                    break;
+                if on_disk || entries.iter().any(|e| e.id != id && e.folder == folder.to_string_lossy() && e.file == try_file) {
+                    continue;
+                }
+                match reserve_episode(&folder, &try_file, &try_meta) {
+                    Ok(Some(part)) => {
+                        (file, meta, free) = (try_file, try_meta, true);
+                        reserved = Some(part);
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(err) => return Err(Error::invalid(format!("Could not make room in {}: {err}", folder.display()))),
                 }
             }
         } else {
@@ -850,11 +928,20 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
             for suffix in fallbacks {
                 let name = format!("{base}{suffix}");
                 let try_folder = folder.with_file_name(&name);
-                if !taken(&try_folder) && !entries.iter().any(|e| e.id != id && e.folder == try_folder.to_string_lossy()) {
-                    meta = try_folder.join(".omafin");
-                    file = format!("{name}.{ext}");
-                    (folder, free) = (try_folder, true);
-                    break;
+                if taken(&try_folder) || entries.iter().any(|e| e.id != id && e.folder == try_folder.to_string_lossy()) {
+                    continue;
+                }
+                let try_file = format!("{name}.{ext}");
+                match reserve_film(&try_folder, &try_file) {
+                    Ok(Some(part)) => {
+                        meta = try_folder.join(".omafin");
+                        file = try_file;
+                        (folder, free) = (try_folder, true);
+                        reserved = Some(part);
+                        break;
+                    }
+                    Ok(None) => continue,
+                    Err(err) => return Err(Error::invalid(format!("Could not make the folder {}: {err}", try_folder.display()))),
                 }
             }
         }
@@ -862,6 +949,7 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
             return Err(Error::invalid("The download folder already holds too many files of that name"));
         }
     }
+    let (part_device, part_inode) = reserved.unwrap_or((0, 0));
     let entry = Entry {
         id: id.to_string(),
         source_id,
@@ -874,9 +962,12 @@ async fn add_one(app: &App, id: &str, source: Option<&str>, season_checked: u64)
         state: State::Queued,
         added: now(),
         device: device_of(&folder).unwrap_or(0),
+        part_device,
+        part_inode,
         ..Default::default()
     };
-    app.downloads.entries.lock().unwrap().push(entry.clone());
+    entries.push(entry.clone());
+    drop(entries);
     app.downloads.save();
     notify(app, &entry);
     Ok(entry)
@@ -910,6 +1001,7 @@ pub async fn resume(app: &App, params: &Value) -> Result<Value> {
                 e.error.clear();
                 e.retry_at = None;
                 e.attempts = 0;
+                e.restarts = 0;
             }
             e.clone()
         })
@@ -929,7 +1021,7 @@ pub async fn cancel(app: &App, params: &Value) -> Result<Value> {
     }
     app.downloads.entries.lock().unwrap().retain(|e| e.id != id);
     app.downloads.save();
-    let _ = std::fs::remove_file(entry.part());
+    remove_part(&entry);
     tidy(app, &entry);
     notify_removed(app, id);
     Ok(json!(true))
@@ -944,10 +1036,34 @@ pub async fn remove(app: &App, params: &Value) -> Result<Value> {
     }
     let root = PathBuf::from(&entry.folder);
     let mut trashed = Vec::new();
-    if entry.card["type"] != "Episode" && only_ours(&entry) {
-        // A film's folder that holds only that film and its metadata goes whole.
-        trashed.push(move_to_trash(&root).map_err(|e| Error::internal(format!("Could not move to the trash: {e}")))?);
-    } else {
+    let mut whole = false;
+    if entry.card["type"] != "Episode" && only_ours(&entry, &root) {
+        // A film's folder that holds only that film and its metadata goes
+        // whole. It is first moved aside under a name of this moment and
+        // looked at again there: a file somebody saved into it between the
+        // look and the move would otherwise go to the trash with it. If it
+        // gained one, the folder goes back and only Omafin's files leave.
+        let mut nonce = [0u8; 6];
+        let _ = getrandom::fill(&mut nonce);
+        let aside = root.with_file_name(format!(".omafin-removing-{}", hex::encode(nonce)));
+        if rename_only_noreplace(&root, &aside).is_ok() {
+            if only_ours(&entry, &aside) {
+                match move_to_trash_as(&aside, &root) {
+                    Ok(path) => {
+                        trashed.push(path);
+                        whole = true;
+                    }
+                    Err(err) => {
+                        let _ = rename_only_noreplace(&aside, &root);
+                        return Err(Error::internal(format!("Could not move to the trash: {err}")));
+                    }
+                }
+            } else {
+                let _ = rename_only_noreplace(&aside, &root);
+            }
+        }
+    }
+    if !whole {
         // Episodes share their season folder, and a film's folder can have
         // gained someone's files: only the video, then its own metadata.
         for path in [entry.video(), PathBuf::from(&entry.meta)] {
@@ -966,9 +1082,9 @@ pub async fn remove(app: &App, params: &Value) -> Result<Value> {
 /// The download's folder is there and holds nothing but what Omafin wrote:
 /// the video, its `.part` file and the `.omafin` metadata. Anything else, or
 /// a folder that cannot be read, counts as someone's.
-fn only_ours(entry: &Entry) -> bool {
+fn only_ours(entry: &Entry, folder: &Path) -> bool {
     let ours = [entry.file.clone(), format!("{}.part", entry.file), ".omafin".to_string()];
-    let Ok(mut dir) = std::fs::read_dir(&entry.folder) else { return false };
+    let Ok(mut dir) = std::fs::read_dir(folder) else { return false };
     dir.all(|e| e.is_ok_and(|e| ours.iter().any(|o| e.file_name() == o.as_str())))
 }
 
@@ -1007,11 +1123,22 @@ fn tidy(app: &App, entry: &Entry) {
 /// Move a file or folder to the desktop trash (the freedesktop.org layout
 /// every file manager reads), so a removed download can be put back.
 pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
+    move_to_trash_as(path, path)
+}
+
+/// The same for something that was just moved aside to be looked at: it is
+/// at `path` now, and the trash records it under the name and place it had,
+/// `was`, so putting it back puts it there.
+fn move_to_trash_as(path: &Path, was: &Path) -> std::io::Result<PathBuf> {
     let base = std::env::var_os("XDG_DATA_HOME")
         .map(PathBuf::from)
         .filter(|p| p.is_absolute())
         .unwrap_or_else(|| crate::paths::home().join(".local/share"))
         .join("Trash");
+    trash_into(&base, path, was)
+}
+
+fn trash_into(base: &Path, path: &Path, was: &Path) -> std::io::Result<PathBuf> {
     let files = base.join("files");
     let info = base.join("info");
     // The trash is the user's alone (the spec asks for 0700): the names in it,
@@ -1021,33 +1148,60 @@ pub fn move_to_trash(path: &Path) -> std::io::Result<PathBuf> {
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&files)?;
         std::fs::DirBuilder::new().recursive(true).mode(0o700).create(&info)?;
     }
-    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
-    let mut target = files.join(&name);
-    let mut n = 1;
-    while target.exists() || info.join(format!("{}.trashinfo", target.file_name().unwrap().to_string_lossy())).exists() {
-        target = files.join(format!("{name} ({n})"));
-        n += 1;
-    }
-    let target_name = target.file_name().and_then(|n| n.to_str()).unwrap_or(&name).to_string();
-    let absolute = std::fs::canonicalize(path)?;
+    let name = was.file_name().and_then(|n| n.to_str()).unwrap_or("video").to_string();
+    let parent = std::fs::canonicalize(was.parent().unwrap_or(Path::new("/")))?;
+    let absolute = parent.join(&name);
     const PATH_SET: &percent_encoding::AsciiSet =
         &percent_encoding::NON_ALPHANUMERIC.remove(b'/').remove(b'-').remove(b'_').remove(b'.').remove(b'~');
     let encoded = percent_encoding::utf8_percent_encode(&absolute.to_string_lossy(), PATH_SET).to_string();
     let stamp = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
-    let info_file = info.join(format!("{target_name}.trashinfo"));
-    {
-        use std::io::Write;
-        use std::os::unix::fs::OpenOptionsExt;
-        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file)?;
-        f.write_all(format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n").as_bytes())?;
+    // A name in the trash is taken by making its .trashinfo, which succeeds
+    // only if there is none, and then moving the file in without replacing:
+    // a name somebody else takes at either step is passed over for the next.
+    for n in 0..1000 {
+        let target_name = if n == 0 { name.clone() } else { format!("{name} ({n})") };
+        let target = files.join(&target_name);
+        let info_file = info.join(format!("{target_name}.trashinfo"));
+        if !matches!(target.try_exists(), Ok(false)) {
+            continue;
+        }
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut f = match std::fs::OpenOptions::new().write(true).create_new(true).mode(0o600).open(&info_file) {
+                Ok(f) => f,
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(err),
+            };
+            if let Err(err) = f.write_all(format!("[Trash Info]\nPath={encoded}\nDeletionDate={stamp}\n").as_bytes()) {
+                let _ = std::fs::remove_file(&info_file);
+                return Err(err);
+            }
+        }
+        // Only a move: a download on another drive than the trash is refused
+        // rather than copied (and never deleted outright).
+        match rename_only_noreplace(path, &target) {
+            Ok(()) => return Ok(target),
+            Err(err) => {
+                let _ = std::fs::remove_file(&info_file);
+                if err.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+        }
     }
-    // Only a move: a download on another drive than the trash is refused
-    // rather than copied (and never deleted outright).
-    if let Err(err) = std::fs::rename(path, &target) {
-        let _ = std::fs::remove_file(&info_file);
-        return Err(err);
+    Err(std::io::Error::other("the trash holds too many things of that name"))
+}
+
+/// A rename that never replaces, and nothing else: no link, no copy.
+fn rename_only_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    let (src, dst) = (c(from)?, c(to)?);
+    if unsafe { libc::renameat2(libc::AT_FDCWD, src.as_ptr(), libc::AT_FDCWD, dst.as_ptr(), libc::RENAME_NOREPLACE) } == 0 {
+        return Ok(());
     }
-    Ok(target)
+    Err(std::io::Error::last_os_error())
 }
 
 // ---------------------------------------------------------------- worker
@@ -1150,6 +1304,8 @@ enum Outcome {
     Fail(String),
     /// Stop with the partial file kept (disk full).
     Pause(String),
+    /// What was downloaded is no use; begin again from nothing, a few times.
+    StartOver(String),
 }
 
 async fn run(app: &Arc<App>, id: &str) {
@@ -1170,6 +1326,7 @@ async fn run(app: &Arc<App>, id: &str) {
                 e.state = State::Done;
                 e.finished = now();
                 e.attempts = 0;
+                e.restarts = 0;
                 e.device = device_of(&e.video()).unwrap_or(e.device);
             }
             Outcome::Stopped => {}
@@ -1181,6 +1338,20 @@ async fn run(app: &Arc<App>, id: &str) {
                         e.error = why.clone();
                     } else {
                         let wait = [2u64, 5, 15, 30, 60, 120, 300, 600][(e.attempts as usize - 1).min(7)];
+                        e.state = State::Queued;
+                        e.error = format!("{why}; trying again in {wait} s");
+                        e.retry_at = Some(now() + wait);
+                    }
+                }
+            }
+            Outcome::StartOver(why) => {
+                if e.state == State::Downloading {
+                    e.restarts += 1;
+                    if e.restarts > 3 {
+                        e.state = State::Failed;
+                        e.error = format!("{why}, again and again; giving up");
+                    } else {
+                        let wait = 5u64 << e.restarts;
                         e.state = State::Queued;
                         e.error = format!("{why}; trying again in {wait} s");
                         e.retry_at = Some(now() + wait);
@@ -1225,22 +1396,59 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
         return Outcome::Fail(format!("Could not make the folder {}: {err}", folder.display()));
     }
     if !entry.meta_saved {
-        match save_metadata(app, entry).await {
-            Ok(()) => {
+        if free_space(&folder).unwrap_or(u64::MAX) < SPACE_FLOOR + EXTRAS_TOTAL {
+            return Outcome::Pause("Not enough space left on the disk; free some and resume".into());
+        }
+        match tokio::time::timeout(METADATA_WITHIN, save_metadata(app, entry)).await {
+            Ok(Ok(())) => {
                 app.downloads.with(&entry.id, |e| e.meta_saved = true);
             }
-            Err(err) if err.code == error::NETWORK => return Outcome::Retry(err.message),
+            Ok(Err(err)) if err.code == error::NETWORK => return Outcome::Retry(err.message),
             // Pictures and subtitles are extras; the film itself still comes.
-            Err(err) => eprintln!("omafin: download metadata for {}: {err}", entry.id),
+            Ok(Err(err)) => eprintln!("omafin: download metadata for {}: {err}", entry.id),
+            Err(_) => eprintln!("omafin: download metadata for {} took too long; left out", entry.id),
         }
     }
+    // Cancelled while the pictures were being fetched: its files are gone,
+    // and none may be made again.
+    if !wanted(app, &entry.id) {
+        return Outcome::Stopped;
+    }
     let part = entry.part();
-    let mut have = std::fs::metadata(&part).map(|m| m.len()).unwrap_or(0);
-    if entry.size > 0 {
-        let free = free_space(&folder).unwrap_or(u64::MAX);
-        if entry.size.saturating_sub(have) + SPARE / 4 > free {
-            return Outcome::Pause(format!("Not enough space: {} more needed, {} free", bytes_text(entry.size - have), bytes_text(free)));
+    // The partial file: the one this download made, and no other.
+    let (file, mut have) = match open_part(entry) {
+        Ok(Part::Ours(file, len)) => (file, len),
+        Ok(Part::Made(file, id)) => {
+            app.downloads.with(&entry.id, |e| (e.part_device, e.part_inode) = id);
+            app.downloads.save();
+            (file, 0)
         }
+        Ok(Part::Adopted(file, id, len)) => {
+            app.downloads.with(&entry.id, |e| (e.part_device, e.part_inode) = id);
+            app.downloads.save();
+            (file, len)
+        }
+        Ok(Part::Foreign) => {
+            return Outcome::Fail(format!("{} is not the file Omafin was writing; it is left as it is", part.display()));
+        }
+        Err(err) => return Outcome::Fail(format!("Could not write {}: {err}", part.display())),
+    };
+    let written = match file.metadata() {
+        Ok(meta) => file_id(&meta),
+        Err(err) => return Outcome::Fail(format!("Could not write {}: {err}", part.display())),
+    };
+    // A partial file as long as the whole one, or longer, has nothing left
+    // to ask the server for: it is downloaded again from the start.
+    if have > 0 && entry.size > 0 && have >= entry.size {
+        if let Err(err) = file.set_len(0) {
+            return Outcome::Fail(format!("Could not write {}: {err}", part.display()));
+        }
+        have = 0;
+        app.downloads.with(&entry.id, |e| e.bytes = 0);
+    }
+    let free = free_space(&folder).unwrap_or(u64::MAX);
+    if entry.size.saturating_sub(have).saturating_add(SPACE_FLOOR) > free {
+        return Outcome::Pause(format!("Not enough space: {} more needed, {} free", bytes_text(entry.size.saturating_sub(have)), bytes_text(free)));
     }
     let mut headers = Vec::new();
     if have > 0 {
@@ -1287,15 +1495,21 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
     if restart && have > 0 {
         if changed && status == 206 {
             // Ask again from the beginning, for the new file.
-            let _ = std::fs::remove_file(&part);
+            let _ = file.set_len(0);
             app.downloads.with(&entry.id, |e| {
                 e.bytes = 0;
                 e.size = 0;
                 e.modified.clear();
             });
-            return Outcome::Retry("The file changed on the server; starting over".into());
+            return Outcome::StartOver("The file changed on the server; starting over".into());
         }
         have = 0;
+    }
+    // The size the server now says, which may be far from the catalogue's:
+    // it has to fit as well, before a byte of it is written.
+    let free = free_space(&folder).unwrap_or(u64::MAX);
+    if total.saturating_sub(have).saturating_add(SPACE_FLOOR) > free {
+        return Outcome::Pause(format!("Not enough space: {} more needed, {} free", bytes_text(total.saturating_sub(have)), bytes_text(free)));
     }
     app.downloads.with(&entry.id, |e| {
         e.size = total;
@@ -1304,22 +1518,20 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
             e.modified = modified.clone();
         }
     });
-    // Never through a link someone planted where the .part file goes.
-    let file = {
-        use std::os::unix::fs::OpenOptionsExt;
-        std::fs::OpenOptions::new().create(true).write(true).truncate(have == 0).custom_flags(libc::O_NOFOLLOW).open(&part)
-    };
-    let file = match file {
-        Ok(f) => f,
-        Err(err) => return Outcome::Fail(format!("Could not write {}: {err}", part.display())),
-    };
+    // Written through the handle opened above, never by name again.
+    if have == 0 {
+        if let Err(err) = file.set_len(0) {
+            return Outcome::Fail(format!("Could not write {}: {err}", part.display()));
+        }
+    }
     let mut file = tokio::fs::File::from_std(file);
-    if have > 0 {
+    {
         use tokio::io::AsyncSeekExt;
         if let Err(err) = file.seek(std::io::SeekFrom::Start(have)).await {
             return Outcome::Fail(format!("Could not resume {}: {err}", part.display()));
         }
     }
+    let mut unchecked = 0u64;
     let mut stream = response.bytes_stream();
     let mut last_progress = Instant::now();
     let mut last_save = Instant::now();
@@ -1335,6 +1547,25 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
             }
             Ok(None) => break,
         };
+        // More than the server said the file holds: not the file. Stopped
+        // here, not after it has run on for as long as the server likes.
+        if total > 0 && have + chunk.len() as u64 > total {
+            let _ = file.flush().await;
+            let _ = file.set_len(0).await;
+            app.downloads.with(&entry.id, |e| e.bytes = 0);
+            return Outcome::StartOver("The file came out larger than the server said; starting over".into());
+        }
+        // Space is looked at all the way through: other things fill a disk
+        // too, and a size the server did not give could not be checked at all.
+        unchecked += chunk.len() as u64;
+        if unchecked >= SPACE_CHECK_EVERY || last_progress.elapsed() >= PROGRESS_EVERY {
+            unchecked = 0;
+            if free_space(&folder).is_some_and(|free| free < SPACE_FLOOR + chunk.len() as u64) {
+                let _ = file.flush().await;
+                app.downloads.with(&entry.id, |e| e.bytes = have);
+                return Outcome::Pause("Not enough space left on the disk; free some and resume".into());
+            }
+        }
         if let Err(err) = file.write_all(&chunk).await {
             let _ = file.flush().await;
             if err.raw_os_error() == Some(libc::ENOSPC) {
@@ -1381,25 +1612,166 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
     if total > 0 && have < total {
         return Outcome::Retry("The server stopped sending before the end".into());
     }
-    if total > 0 && have > total {
-        let _ = std::fs::remove_file(&part);
-        app.downloads.with(&entry.id, |e| e.bytes = 0);
-        return Outcome::Retry("The file came out larger than the server said; starting over".into());
+    // The name must still lead to the file that was written.
+    if !is_part(&part, written) {
+        return Outcome::Fail(format!("{} is not the file Omafin was writing; it is left as it is", part.display()));
     }
     // A file that appeared there meanwhile is someone's; never replace it.
-    match rename_noreplace(&part, &entry.video()) {
-        Ok(()) => Outcome::Done,
-        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+    // On a blocking thread: a drive that can neither rename without
+    // replacing nor link gets the file copied, which takes a while.
+    let video = entry.video();
+    let moved = tokio::task::spawn_blocking(move || rename_noreplace(&part, &video)).await;
+    match moved {
+        Ok(Ok(())) => Outcome::Done,
+        Ok(Err(err)) if err.kind() == std::io::ErrorKind::AlreadyExists => {
             Outcome::Fail(format!("{} is already there; Omafin will not replace it", entry.video().display()))
         }
+        Ok(Err(err)) => Outcome::Fail(format!("Could not finish the file: {err}")),
         Err(err) => Outcome::Fail(format!("Could not finish the file: {err}")),
     }
 }
 
-/// Rename that refuses to replace what is at `to`, in one step
-/// (RENAME_NOREPLACE), so nothing can appear between a check and the move.
-/// A filesystem without it (some network and FAT drives say EINVAL) gets a
-/// check just before a plain rename.
+/// (st_dev, st_ino): which file a handle or a name leads to.
+fn file_id(meta: &std::fs::Metadata) -> (u64, u64) {
+    use std::os::unix::fs::MetadataExt;
+    (meta.dev(), meta.ino())
+}
+
+/// Does `path` name, itself and not through a link, the file `id`?
+fn is_part(path: &Path, id: (u64, u64)) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_file() && file_id(&m) == id)
+}
+
+/// A new file at `path`, made only if nothing is there (a link included),
+/// and which file it is.
+fn create_exclusive(path: &Path) -> std::io::Result<(std::fs::File, (u64, u64))> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().write(true).create_new(true).custom_flags(libc::O_NOFOLLOW).open(path)?;
+    let id = file_id(&file.metadata()?);
+    Ok((file, id))
+}
+
+/// Reserve an episode's place in its season folder: its `.part` file and its
+/// metadata folder, each made only if nothing is there. None when the name
+/// is taken after all; nothing is left behind then.
+fn reserve_episode(folder: &Path, file: &str, meta: &Path) -> std::io::Result<Option<(u64, u64)>> {
+    std::fs::create_dir_all(folder)?;
+    let part = folder.join(format!("{file}.part"));
+    let id = match create_exclusive(&part) {
+        Ok((_, id)) => id,
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(err) => return Err(err),
+    };
+    let made = meta.parent().map_or(Ok(()), private_dir).and_then(|()| std::fs::create_dir(meta)).and_then(|()| private_dir(meta));
+    match made {
+        Ok(()) => Ok(Some(id)),
+        Err(err) => {
+            if is_part(&part, id) {
+                let _ = std::fs::remove_file(&part);
+            }
+            if err.kind() == std::io::ErrorKind::AlreadyExists { Ok(None) } else { Err(err) }
+        }
+    }
+}
+
+/// Reserve a film's place: a folder of its own, made only if nothing is
+/// there, with its `.part` file and metadata folder in it.
+fn reserve_film(folder: &Path, file: &str) -> std::io::Result<Option<(u64, u64)>> {
+    if let Some(parent) = folder.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    match std::fs::create_dir(folder) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => return Ok(None),
+        Err(err) => return Err(err),
+    }
+    let made = create_exclusive(&folder.join(format!("{file}.part"))).and_then(|(_, id)| private_dir(&folder.join(".omafin")).map(|()| id));
+    match made {
+        Ok(id) => Ok(Some(id)),
+        Err(err) => {
+            // Only what was just made here; a folder that gained anything else stays.
+            let _ = std::fs::remove_file(folder.join(format!("{file}.part")));
+            let _ = std::fs::remove_dir(folder.join(".omafin"));
+            let _ = std::fs::remove_dir(folder);
+            Err(err)
+        }
+    }
+}
+
+enum Part {
+    /// The file this download made earlier, and how much of it is written.
+    Ours(std::fs::File, u64),
+    /// None was there: a new one, made exclusively.
+    Made(std::fs::File, (u64, u64)),
+    /// The download's own from before, to be noted afresh: one an earlier
+    /// version left without a note, or one whose drive is numbered
+    /// differently since the computer started again. Resumed like `Ours`.
+    Adopted(std::fs::File, (u64, u64), u64),
+    /// Something is there that this download did not make.
+    Foreign,
+}
+
+/// Open the download's partial file for writing. Only the file noted when
+/// the download made it counts as its own; it is opened without following
+/// a link and compared by what the handle leads to, so a file swapped in
+/// under the name is noticed, not written to. A download from an earlier
+/// version noted nothing: its `.part` is taken over once, if it is an
+/// ordinary file, and noted from then on.
+fn open_part(entry: &Entry) -> std::io::Result<Part> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let part = entry.part();
+    let known = (entry.part_device, entry.part_inode);
+    match std::fs::OpenOptions::new().write(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK).open(&part) {
+        Ok(file) => {
+            let meta = file.metadata()?;
+            if !meta.file_type().is_file() {
+                return Ok(Part::Foreign);
+            }
+            let id = file_id(&meta);
+            if id == known {
+                Ok(Part::Ours(file, meta.len()))
+            } else if known == (0, 0) || id.1 == known.1 {
+                // A device number does not outlive a restart on every
+                // filesystem (btrfs subvolumes, USB drives); the file's own
+                // number on its drive does.
+                Ok(Part::Adopted(file, id, meta.len()))
+            } else {
+                Ok(Part::Foreign)
+            }
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => match create_exclusive(&part) {
+            Ok((file, id)) => Ok(Part::Made(file, id)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => Ok(Part::Foreign),
+            Err(err) => Err(err),
+        },
+        // A link, or something that is not a file.
+        Err(err) if matches!(err.raw_os_error(), Some(libc::ELOOP) | Some(libc::ENXIO)) => Ok(Part::Foreign),
+        Err(err) => Err(err),
+    }
+}
+
+/// Throw the download's partial file away, if the name still leads to the
+/// file the download made. Anything else under that name is not touched.
+fn remove_part(entry: &Entry) {
+    let part = entry.part();
+    let known = (entry.part_device, entry.part_inode);
+    let ours = if known == (0, 0) {
+        // From an earlier version, which noted nothing: an ordinary file only.
+        std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file())
+    } else {
+        std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file() && file_id(&m).1 == known.1)
+    };
+    if ours {
+        let _ = std::fs::remove_file(&part);
+    }
+}
+
+/// Move `from` to `to` without ever replacing what is at `to`. One step
+/// where the filesystem has it (RENAME_NOREPLACE). Where it does not (some
+/// network drives say EINVAL), a hard link, which is refused when the name is
+/// taken. Where there are no links either (FAT and its kin), the file is
+/// copied into one made exclusively there. No path leaves a moment in which
+/// a file that appeared at `to` could be replaced.
 fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
     use std::os::unix::ffi::OsStrExt;
     let c = |p: &Path| std::ffi::CString::new(p.as_os_str().as_bytes()).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput));
@@ -1408,13 +1780,39 @@ fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
         return Ok(());
     }
     let err = std::io::Error::last_os_error();
-    if err.raw_os_error() != Some(libc::EINVAL) {
+    if !matches!(err.raw_os_error(), Some(libc::EINVAL) | Some(libc::ENOSYS)) {
         return Err(err);
     }
-    if !matches!(to.try_exists(), Ok(false)) {
-        return Err(std::io::ErrorKind::AlreadyExists.into());
+    match move_by_link(from, to) {
+        Err(err) if err.kind() != std::io::ErrorKind::AlreadyExists => move_by_copy(from, to),
+        done => done,
     }
-    std::fs::rename(from, to)
+}
+
+/// `to` becomes a second name for the file, then the first name goes. The
+/// link is refused if anything is at `to`.
+fn move_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
+    std::fs::hard_link(from, to)?;
+    let _ = std::fs::remove_file(from);
+    Ok(())
+}
+
+/// The file's bytes into a new file at `to`, made only if nothing is there,
+/// then the original goes. A copy that fails takes back only the file it
+/// made itself.
+fn move_by_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut source = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW).open(from)?;
+    let (mut target, id) = create_exclusive(to)?;
+    let copied = std::io::copy(&mut source, &mut target).and_then(|_| target.sync_all());
+    if let Err(err) = copied {
+        if is_part(to, id) {
+            let _ = std::fs::remove_file(to);
+        }
+        return Err(err);
+    }
+    let _ = std::fs::remove_file(from);
+    Ok(())
 }
 
 /// The item, its pictures, its text subtitles and (for an episode) its
@@ -1423,9 +1821,11 @@ async fn save_metadata(app: &App, entry: &Entry) -> Result<()> {
     let uid = user_id(app)?;
     let meta = PathBuf::from(&entry.meta);
     private_dir(&meta)?;
+    // What the extras may still weigh together.
+    let mut budget = EXTRAS_TOTAL;
     let item = app.jellyfin.get(&format!("/Items/{}?userId={uid}", entry.id)).await?;
     write_json(&meta.join("item.json"), &item)?;
-    save_images(app, &item, &meta).await;
+    save_images(app, &item, &meta, &mut budget).await;
     // Intros and credits, for Skip offline.
     if let Ok(segments) = app.jellyfin.get(&format!("/MediaSegments/{}", entry.id)).await {
         let _ = write_json(&meta.join("segments.json"), &segments);
@@ -1440,22 +1840,17 @@ async fn save_metadata(app: &App, entry: &Entry) -> Result<()> {
         .and_then(|v| v.as_array())
         .cloned()
         .unwrap_or_default();
-    for s in streams.iter().filter(|s| s["Type"] == "Subtitle" && s["IsTextSubtitleStream"] == true) {
+    for s in streams.iter().filter(|s| s["Type"] == "Subtitle" && s["IsTextSubtitleStream"] == true).take(SUBTITLES_MAX) {
         let Some(index) = s["Index"].as_i64() else { continue };
         let path = format!("/Videos/{}/{}/Subtitles/{index}/0/Stream.vtt", entry.id, entry.source_id);
-        if let Ok(response) = app.jellyfin.raw(&path, &[]).await {
-            if let Ok(bytes) = response.bytes().await {
-                std::fs::create_dir_all(&subs)?;
-                let lang = clean_name(s["Language"].as_str().unwrap_or("und"));
-                std::fs::write(subs.join(format!("{index}.{lang}.vtt")), &bytes)?;
-            }
-        }
+        let lang = clean_name(s["Language"].as_str().unwrap_or("und"));
+        let _ = save_extra(app, &path, &subs.join(format!("{index}.{lang}.vtt")), &mut budget).await;
     }
     // People's pictures, small, for the cast row.
     let people = meta.join("people");
     for p in item.get("People").and_then(|v| v.as_array()).cloned().unwrap_or_default().iter().take(20) {
         let (Some(pid), Some(tag)) = (p["Id"].as_str().filter(|i| valid_id(i)), p["PrimaryImageTag"].as_str()) else { continue };
-        let _ = save_image(app, &format!("/Items/{pid}/Images/Primary?tag={tag}&fillWidth=240&quality=85"), &people.join(format!("{pid}.jpg"))).await;
+        let _ = save_extra(app, &format!("/Items/{pid}/Images/Primary?tag={}&fillWidth=240&quality=85", crate::jellyfin::q(tag)), &people.join(format!("{pid}.jpg")), &mut budget).await;
     }
     if !entry.series_meta.is_empty() {
         let series_meta = PathBuf::from(&entry.series_meta);
@@ -1464,14 +1859,14 @@ async fn save_metadata(app: &App, entry: &Entry) -> Result<()> {
                 private_dir(&series_meta)?;
                 let series = app.jellyfin.get(&format!("/Items/{series_id}?userId={uid}")).await?;
                 write_json(&series_meta.join("item.json"), &series)?;
-                save_images(app, &series, &series_meta).await;
+                save_images(app, &series, &series_meta, &mut budget).await;
             }
         }
     }
     Ok(())
 }
 
-async fn save_images(app: &App, item: &Value, dir: &Path) {
+async fn save_images(app: &App, item: &Value, dir: &Path, budget: &mut u64) {
     let id = item["Id"].as_str().unwrap_or("");
     if !valid_id(id) {
         return;
@@ -1479,24 +1874,30 @@ async fn save_images(app: &App, item: &Value, dir: &Path) {
     let mut wanted: HashMap<&str, String> = HashMap::new();
     for (kind, width) in [("Primary", 600), ("Thumb", 960), ("Logo", 800)] {
         if let Some(tag) = item.pointer(&format!("/ImageTags/{kind}")).and_then(|v| v.as_str()) {
-            wanted.insert(kind, format!("/Items/{id}/Images/{kind}?tag={tag}&fillWidth={width}&quality=90"));
+            wanted.insert(kind, format!("/Items/{id}/Images/{kind}?tag={}&fillWidth={width}&quality=90", crate::jellyfin::q(tag)));
         }
     }
     if let Some(tag) = item.pointer("/BackdropImageTags/0").and_then(|v| v.as_str()) {
-        wanted.insert("Backdrop", format!("/Items/{id}/Images/Backdrop?tag={tag}&fillWidth=1920&quality=85"));
+        wanted.insert("Backdrop", format!("/Items/{id}/Images/Backdrop?tag={}&fillWidth=1920&quality=85", crate::jellyfin::q(tag)));
     }
     for (kind, url) in wanted {
-        let _ = save_image(app, &url, &dir.join(format!("{}.img", kind.to_ascii_lowercase()))).await;
+        let _ = save_extra(app, &url, &dir.join(format!("{}.img", kind.to_ascii_lowercase())), budget).await;
     }
 }
 
-async fn save_image(app: &App, url: &str, path: &Path) -> Result<()> {
-    let response = app.jellyfin.raw(url, &[]).await?;
-    let bytes = response.bytes().await.map_err(|e| crate::jellyfin::network_error(&e))?;
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+/// One picture or subtitle track saved beside a download: read within a
+/// size and a time of its own, counted against what all of a download's
+/// extras may weigh, and written through a new file that then takes the
+/// name, never through whatever lies under the name.
+async fn save_extra(app: &App, url: &str, path: &Path, budget: &mut u64) -> Result<()> {
+    let most = EXTRA_MAX.min(usize::try_from(*budget).unwrap_or(usize::MAX));
+    if most == 0 {
+        return Err(Error::invalid("This download's pictures and subtitles already take all the room they may"));
     }
-    std::fs::write(path, &bytes)?;
+    let response = app.jellyfin.raw(url, &[]).await?;
+    let bytes = crate::jellyfin::read_body(response, most, EXTRA_WITHIN).await?;
+    *budget -= bytes.len() as u64;
+    crate::paths::write_private(path, &bytes)?;
     Ok(())
 }
 
@@ -1508,7 +1909,11 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     if let Some(item) = value.as_object_mut() {
         item.remove("UserData");
     }
-    crate::paths::write_private(path, &serde_json::to_vec_pretty(&value)?)?;
+    let bytes = serde_json::to_vec_pretty(&value)?;
+    if bytes.len() > ITEM_JSON_MAX {
+        return Err(Error::new(error::SERVER, "The server's details for this are too large to keep"));
+    }
+    crate::paths::write_private(path, &bytes)?;
     Ok(())
 }
 
@@ -1517,10 +1922,27 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// it is not.
 fn private_dir(meta: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::create_dir_all(meta)?;
     let top = meta.ancestors().position(|d| d.file_name().and_then(|n| n.to_str()) == Some(".omafin"));
+    // `.omafin` and what is under it are folders of Omafin's own making. A
+    // link in the place of one (in a download folder others can write to)
+    // would send the pictures, and later the tidying up, somewhere else.
+    let linked = |meta: &Path| {
+        meta.ancestors().take(top.map_or(1, |i| i + 1)).any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_dir()))
+    };
+    if linked(meta) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder Omafin made", meta.display())));
+    }
+    std::fs::create_dir_all(meta)?;
+    if linked(meta) {
+        return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder Omafin made", meta.display())));
+    }
     for dir in meta.ancestors().take(top.map_or(1, |i| i + 1)) {
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        // Folders themselves, never what a link in their place points at,
+        // and only when they are not private already.
+        let Ok(now) = std::fs::symlink_metadata(dir) else { continue };
+        if now.file_type().is_dir() && now.permissions().mode() & 0o777 != 0o700 {
+            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        }
     }
     Ok(())
 }
@@ -1711,5 +2133,122 @@ mod tests {
         std::fs::remove_file(&video).unwrap();
         rename_noreplace(&part, &video).unwrap();
         assert!(!part.exists() && std::fs::read(&video).unwrap() == b"download");
+    }
+
+    #[test]
+    fn a_finished_file_moves_without_replacing_by_link_and_by_copy() {
+        // The two ways used where the filesystem cannot rename without
+        // replacing: each refuses a name that is taken, and leaves it alone.
+        for mover in [move_by_link as fn(&Path, &Path) -> std::io::Result<()>, move_by_copy] {
+            let dir = tempfile::tempdir().unwrap();
+            let (part, video) = (dir.path().join("a.mkv.part"), dir.path().join("a.mkv"));
+            std::fs::write(&part, b"film").unwrap();
+            std::fs::write(&video, b"someone's").unwrap();
+            let err = mover(&part, &video).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+            assert_eq!(std::fs::read(&video).unwrap(), b"someone's");
+            assert_eq!(std::fs::read(&part).unwrap(), b"film");
+            // A link under the name is somebody's too, and is not written through.
+            std::fs::remove_file(&video).unwrap();
+            let elsewhere = dir.path().join("elsewhere");
+            std::fs::write(&elsewhere, b"untouched").unwrap();
+            std::os::unix::fs::symlink(&elsewhere, &video).unwrap();
+            assert!(mover(&part, &video).is_err());
+            assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
+            // A free name: the file arrives whole and the part is gone.
+            std::fs::remove_file(&video).unwrap();
+            mover(&part, &video).unwrap();
+            assert_eq!(std::fs::read(&video).unwrap(), b"film");
+            assert!(!part.exists());
+        }
+    }
+
+    #[test]
+    fn only_the_part_file_the_download_made_is_written_or_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("Shows/Show/Season 01");
+        let meta = folder.join(".omafin/S01E01 - Pilot");
+        // Reserving makes the .part and the metadata folder, once.
+        let id = reserve_episode(&folder, "S01E01 - Pilot.mkv", &meta).unwrap().expect("a free name is reserved");
+        assert!(meta.is_dir());
+        assert_eq!(reserve_episode(&folder, "S01E01 - Pilot.mkv", &meta).unwrap(), None, "a taken name is passed over");
+        let mut entry = Entry { folder: folder.to_string_lossy().into_owned(), file: "S01E01 - Pilot.mkv".into(), part_device: id.0, part_inode: id.1, ..Default::default() };
+        std::fs::write(entry.part(), b"12345").unwrap();
+        assert!(matches!(open_part(&entry).unwrap(), Part::Ours(_, 5)));
+        // Another file under the name (the first moved away, a new one put
+        // there): not resumed, not truncated, not removed.
+        std::fs::rename(entry.part(), dir.path().join("moved")).unwrap();
+        std::fs::write(entry.part(), b"someone's partial file").unwrap();
+        assert!(matches!(open_part(&entry).unwrap(), Part::Foreign));
+        remove_part(&entry);
+        assert_eq!(std::fs::read(entry.part()).unwrap(), b"someone's partial file");
+        // A link under the name is not followed.
+        std::fs::remove_file(entry.part()).unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, b"untouched").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, entry.part()).unwrap();
+        assert!(matches!(open_part(&entry).unwrap(), Part::Foreign));
+        remove_part(&entry);
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"untouched");
+        assert!(entry.part().symlink_metadata().is_ok());
+        // Nothing there: a new one is made, exclusively, and noted.
+        std::fs::remove_file(entry.part()).unwrap();
+        let Part::Made(_, made) = open_part(&entry).unwrap() else { panic!("a missing part is made anew") };
+        (entry.part_device, entry.part_inode) = made;
+        assert!(matches!(open_part(&entry).unwrap(), Part::Ours(_, 0)));
+        remove_part(&entry);
+        assert!(!entry.part().exists());
+        // A film gets a folder of its own, and never one that is there.
+        let film = dir.path().join("Movies/Dune (2021)");
+        assert!(reserve_film(&film, "Dune (2021).mkv").unwrap().is_some());
+        assert!(film.join("Dune (2021).mkv.part").is_file() && film.join(".omafin").is_dir());
+        assert_eq!(reserve_film(&film, "Dune (2021).mkv").unwrap(), None);
+    }
+
+    #[test]
+    fn the_trash_never_replaces_and_skips_names_that_are_taken() {
+        let dir = tempfile::tempdir().unwrap();
+        let trash = dir.path().join("data/Trash");
+        std::fs::create_dir_all(trash.join("files")).unwrap();
+        std::fs::create_dir_all(trash.join("info")).unwrap();
+        // A file of that name already in the trash, and an info file left
+        // behind for the next name: both are passed over, neither touched.
+        std::fs::write(trash.join("files/film.mkv"), b"earlier").unwrap();
+        std::fs::write(trash.join("info/film.mkv (1).trashinfo"), b"left behind").unwrap();
+        let film = dir.path().join("film.mkv");
+        std::fs::write(&film, b"film").unwrap();
+        let moved = trash_into(&trash, &film, &film).unwrap();
+        assert_eq!(moved, trash.join("files/film.mkv (2)"));
+        assert_eq!(std::fs::read(trash.join("files/film.mkv")).unwrap(), b"earlier");
+        assert_eq!(std::fs::read(trash.join("info/film.mkv (1).trashinfo")).unwrap(), b"left behind");
+        assert!(trash.join("info/film.mkv (2).trashinfo").is_file());
+        // A move that fails after its info file was made takes the info back.
+        let late = dir.path().join("late.mkv");
+        std::fs::write(&late, b"x").unwrap();
+        if unsafe { libc::geteuid() } != 0 {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o555)).unwrap();
+            assert!(trash_into(&trash, &late, &late).is_err());
+            std::fs::set_permissions(trash.join("files"), std::fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(!trash.join("info/late.mkv.trashinfo").exists());
+            assert!(late.exists());
+        }
+    }
+
+    #[test]
+    fn names_are_never_hidden_or_reordered() {
+        assert_eq!(clean_name(". .omafin"), "omafin");
+        assert_eq!(clean_name(" . .. hidden film"), "hidden film");
+        assert_eq!(clean_name("..."), "Untitled");
+        // A right-to-left override would show "gpj.exe" as "exe.jpg".
+        assert_eq!(clean_name("film\u{202E}gpj.mkv"), "filmgpj.mkv");
+        assert_eq!(clean_name("a\u{200B}b"), "ab");
+    }
+
+    #[test]
+    fn long_names_fit_in_a_file_name() {
+        let name = clean_name(&"映".repeat(200));
+        assert!(name.len() <= 120 && !name.is_empty());
+        assert!(name.chars().all(|c| c == '映'));
     }
 }

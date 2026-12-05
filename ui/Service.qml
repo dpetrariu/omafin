@@ -22,7 +22,11 @@ Item {
   property var barWidgetRegistry: null
 
   readonly property string pluginDir: decodeURIComponent(String(Qt.resolvedUrl("..")).replace(/^file:\/\//, "")).replace(/\/$/, "")
-  readonly property string executable: Quickshell.env("OMAFIN_BIN") || (pluginDir + "/bin/omafin")
+  // Set only by the tests' own shell (tests/ui/shell.qml, from OMAFIN_BIN):
+  // a backend to run as it is. The installed plugin reads no such setting
+  // from anywhere, so nothing outside can switch the check below off.
+  property string developmentExecutable: ""
+  readonly property string executable: developmentExecutable || (pluginDir + "/bin/omafin")
   readonly property string version: manifest && manifest.version ? String(manifest.version) : "0.1.0"
 
   // ---------------------------------------------------------------- backend
@@ -36,9 +40,21 @@ Item {
   // person's own, is asked for its version and never replaced. OMAFIN_BIN
   // (tests, development) names a backend to run as it is.
   //
-  // The same check runs again before the backend is restarted after a crash,
-  // so a file swapped in later is not run either.
-  readonly property bool developmentBinary: !!Quickshell.env("OMAFIN_BIN")
+  // The check answers on two channels, a line of text and the exit status,
+  // and is believed only when both say the same thing; a check that failed
+  // to find out is a failure here, never a yes.
+  //
+  // And the answer is not what starts the backend. It only decides what this
+  // file shows and whether to download. The backend is always started
+  // through scripts/fetch-backend.sh --run, which makes the comparison itself
+  // and runs bin/omafin only when it holds: on the first start, on every
+  // restart after a crash, and for the version question to a build made here.
+  readonly property bool developmentBinary: developmentExecutable !== ""
+  readonly property string checkScript: pluginDir + "/scripts/fetch-backend.sh"
+  // How bin/omafin is run: checked first, by the script, in one step.
+  function checkedCommand(args) {
+    return developmentBinary ? [executable].concat(args) : ["bash", checkScript, "--run"].concat(args)
+  }
   property string backendState: "checking"   // checking | downloading | ready | failed | outdated
   property string backendMessage: ""
   property string binaryVersion: ""
@@ -94,27 +110,39 @@ Item {
     }
   }
 
-  // Is bin/omafin the build pinned for this version (0), or one made here
-  // (2)? The script reads the file and compares checksums; it runs nothing.
+  // Is bin/omafin the build pinned for this version, or one made here? The
+  // script reads the file and compares checksums; it runs nothing. Each
+  // answer is a line and a status that must agree (see the script).
   Process {
     id: pinProbe
-    command: ["bash", root.pluginDir + "/scripts/fetch-backend.sh", "--check", root.version]
+    property string answer: ""
+    command: ["bash", root.checkScript, "--check", root.version]
+    onStarted: answer = ""
+    stdout: SplitParser {
+      onRead: data => pinProbe.answer = String(data).trim()
+    }
     stderr: SplitParser {
       onRead: data => root.backendMessage = String(data)
     }
     onExited: function(code) {
       var fetched = root.justFetched
       root.justFetched = false
-      root.devCheckout = code === 2
-      if (code === 0) {
+      var said = pinProbe.answer
+      pinProbe.answer = ""
+      var pinned = code === 0 && said === "omafin-backend: pinned " + root.version
+      var builtHere = code === 10 && said === "omafin-backend: built-here"
+      var absent = code === 1 && said === "omafin-backend: absent"
+      root.devCheckout = builtHere
+      if (pinned) {
         root.binaryVersion = root.version
         root.backendMessage = ""
         root.backendState = "ready"
         root.backendChecked()
-      } else if (code === 2) {
+      } else if (builtHere) {
         versionProbe.running = true
-      } else if (code !== 1) {
-        // No checksum for this version, or no build for this machine.
+      } else if (!absent) {
+        // No checksum for this version, no build for this machine, or the
+        // check itself failed. Nothing is run and nothing is downloaded.
         root.backendState = "failed"
         if (!root.backendMessage) root.backendMessage = "The backend could not be checked (" + code + ")"
       } else if (fetched) {
@@ -140,10 +168,11 @@ Item {
     }
   }
 
-  // A build made here, or OMAFIN_BIN: ask it for its version.
+  // A build made here, or OMAFIN_BIN: ask it for its version. The build made
+  // here is compared with its note once more by the script that runs it.
   Process {
     id: versionProbe
-    command: [root.executable, "version"]
+    command: root.checkedCommand(["version"])
     stdout: SplitParser {
       onRead: data => {
         var m = /^omafin (\S+) /.exec(String(data))
@@ -170,7 +199,7 @@ Item {
 
   Process {
     id: fetcher
-    command: ["bash", root.pluginDir + "/scripts/fetch-backend.sh", root.version]
+    command: ["bash", root.checkScript, root.version]
     stderr: SplitParser {
       onRead: data => root.backendMessage = String(data)
     }
@@ -199,6 +228,7 @@ Item {
   Backend {
     id: rustBackend
     executable: root.backendState === "ready" || root.backendState === "outdated" ? root.executable : ""
+    command: root.checkedCommand(["serve"])
     checkedRestarts: true
     // The backend stopped. Check the file again before it is run again.
     onRestartDue: {

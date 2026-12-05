@@ -14,7 +14,7 @@
   "entryPoints": {
     "service": "ui/Service.qml",
     "barWidget": "ui/BarWidget.qml",
-    "panel": "ui/App.qml"
+    "panel": "ui/Panel.qml"
   },
   "barWidget": {
     "displayName": "Omafin",

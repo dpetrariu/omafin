@@ -445,6 +445,9 @@ def main():
         assert time.time() - t < 3, "play.stop waited on mpv"
         wait_for("the replaced mpv is reported stopped", lambda: [r["kind"] for r in state(port)["reports"] if r["session"] == long_one["session"]][-1] == "stop", 10)
         second = b.call("play.mpv", {"id": BLADE})
+        # Playing, not merely launched: one replaced before it began has
+        # nothing to report, and how fast that goes is not what is tested.
+        wait_for("the second mpv starts", lambda: any(r["kind"] == "start" and r["session"] == second["session"] for r in state(port)["reports"]), 10)
         third = b.call("play.mpv", {"id": ARRIVAL})
         wait_for("the second mpv is ended by the third", lambda: any(r["kind"] == "stop" and r["session"] == second["session"] for r in state(port)["reports"]), 10)
         wait_for("the third mpv starts", lambda: any(r["kind"] == "start" and r["session"] == third["session"] for r in state(port)["reports"]), 10)

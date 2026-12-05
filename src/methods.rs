@@ -100,9 +100,11 @@ async fn settings_update(app: &App, params: &Value) -> Result<Value> {
         let mut settings = app.settings.write().unwrap();
         let before = settings.clone();
         settings.apply_patch(&patch)?;
+        // Saved before the lock is let go, so two changes that overlap reach
+        // the disk in the order they were made.
+        settings.save(&app.paths)?;
         (before, settings.clone())
     };
-    after.save(&app.paths)?;
     if before.server_url != after.server_url
         || before.external_url != after.external_url
         || before.server_enabled != after.server_enabled
@@ -166,9 +168,16 @@ async fn finish_sign_in(app: &App, url: &str, auth: &Value) -> Result<Value> {
     if !crate::jellyfin::valid_id(&user_id) {
         return Err(Error::new(error::SERVER, "Jellyfin did not say who signed in"));
     }
+    let info = app.jellyfin.public_info(url).await.unwrap_or(Value::Null);
+    // The sign-in itself names the server; the public info is the fallback.
+    // Without a name for the server the session could later be offered to
+    // whatever answers at the address, so there is no sign-in without one.
+    let server_id = auth.get("ServerId").or_else(|| info.get("Id")).and_then(|v| v.as_str()).unwrap_or("").to_string();
+    if server_id.is_empty() {
+        return Err(Error::new(error::SERVER, "Jellyfin did not say which server this is"));
+    }
     let storage = secrets::store(&app.paths, &token).await?;
     *app.token_storage.write().unwrap() = storage.as_str();
-    let info = app.jellyfin.public_info(url).await.unwrap_or(Value::Null);
     {
         let mut settings = app.settings.write().unwrap();
         // A sign-in at the away address keeps the home one, and the reverse.
@@ -178,13 +187,7 @@ async fn finish_sign_in(app: &App, url: &str, auth: &Value) -> Result<Value> {
         }
         settings.user_id = user_id;
         settings.user_name = auth.pointer("/User/Name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-        // The sign-in itself names the server; the public info is the fallback.
-        settings.server_id = auth
-            .get("ServerId")
-            .or_else(|| info.get("Id"))
-            .and_then(|v| v.as_str())
-            .unwrap_or("")
-            .to_string();
+        settings.server_id = server_id;
         settings.server_name = info.get("ServerName").and_then(|v| v.as_str()).unwrap_or("").to_string();
         settings.save(&app.paths)?;
     }

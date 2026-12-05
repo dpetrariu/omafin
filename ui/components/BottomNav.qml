@@ -55,6 +55,7 @@ Item {
           Text {
             anchors.horizontalCenter: parent.horizontalCenter
             text: tab.modelData.label
+            textFormat: Text.PlainText
             color: tab.active ? root.theme.foreground : root.theme.dim
             font.family: root.theme.font
             font.pixelSize: root.theme.caption

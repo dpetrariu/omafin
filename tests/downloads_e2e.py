@@ -330,6 +330,119 @@ def main():
         b.call("downloads.remove", {"id": FARGO})
         print("ok: another version of a film downloads its own file")
 
+        # Somebody's file turns up where the partial file was: it is not
+        # resumed, not written to, and not removed by a cancel.
+        control(port, throttle=300_000)
+        b.call("downloads.add", {"id": EDGE})
+        wait_for("part of Edge", lambda: (entry(b, EDGE) or {}).get("bytes", 0) > 300_000, 20)
+        b.call("downloads.pause", {"id": EDGE})
+        wait_state(b, EDGE, "paused")
+        part = entry(b, EDGE)["path"] + ".part"
+        edge_folder = os.path.dirname(part)
+        os.rename(part, part + ".was")
+        with open(part, "wb") as f:
+            f.write(b"somebody's own partial file")
+        control(port, throttle=0)
+        b.call("downloads.resume", {"id": EDGE})
+        failed = wait_state(b, EDGE, "failed")
+        assert "not the file Omafin was writing" in failed["error"], failed["error"]
+        assert open(part, "rb").read() == b"somebody's own partial file"
+        b.call("downloads.cancel", {"id": EDGE})
+        assert open(part, "rb").read() == b"somebody's own partial file", "cancel removed a file that was not the download's"
+        os.remove(part)
+        os.remove(part + ".was")
+        shutil.rmtree(edge_folder, ignore_errors=True)
+        print("ok: a file that takes the partial file's place is neither written to nor removed")
+
+        # A server that sends more than the file holds, without end: stopped
+        # as soon as it passes the size, tried again a few times, then given
+        # up on, with nothing left to fill the disk.
+        control(port, oversend=64 * 1024 * 1024)
+        asked = len([d for d in state(port)["downloads"] if d["item"] == EDGE])
+        b.call("downloads.add", {"id": EDGE})
+        part = entry(b, EDGE)["path"] + ".part"
+        edge_folder = os.path.dirname(part)
+        failed = wait_state(b, EDGE, "failed", 120)
+        assert "larger than the server said" in failed["error"] and "giving up" in failed["error"], failed["error"]
+        size = len(expected(EDGE))
+        assert os.path.getsize(part) <= size, (os.path.getsize(part), size)
+        tries = len([d for d in state(port)["downloads"] if d["item"] == EDGE]) - asked
+        assert tries == 4, f"{tries} tries, not the first and three more"
+        control(port, oversend=0)
+        b.call("downloads.cancel", {"id": EDGE})
+        assert not os.path.exists(edge_folder)
+        print("ok: a download that outgrows its size is stopped and, after a few tries, given up")
+
+        # Pictures far larger than a picture: left out, each cut off at its
+        # limit; the film itself still downloads.
+        control(port, bigImage=17 * 1024 * 1024)
+        b.call("downloads.add", {"id": EDGE})
+        done = wait_state(b, EDGE, "done", 120)
+        edge_folder = os.path.dirname(done["path"])
+        meta = os.path.join(edge_folder, ".omafin")
+        assert os.path.isfile(os.path.join(meta, "item.json"))
+        pictures = [n for n in os.listdir(meta) if n.endswith(".img")] + (os.listdir(os.path.join(meta, "people")) if os.path.isdir(os.path.join(meta, "people")) else [])
+        assert not pictures, f"oversized pictures were saved: {pictures}"
+        assert open(done["path"], "rb").read() == expected(EDGE)
+        control(port, bigImage=0)
+        b.call("downloads.remove", {"id": EDGE})
+        print("ok: oversized pictures are left out and the film still downloads")
+
+        # Asked for twice at the same moment: one entry, one folder.
+        movies = os.path.join(videos, "Movies")
+        before = set(os.listdir(movies))
+        for rid in ("twice-1", "twice-2"):
+            b.proc.stdin.write(json.dumps({"jsonrpc": "2.0", "id": rid, "method": "downloads.add", "params": {"id": EDGE}}) + "\n")
+        b.proc.stdin.flush()
+        answered = 0
+        while answered < 2:
+            msg = json.loads(b.proc.stdout.readline())
+            if msg.get("id") in ("twice-1", "twice-2"):
+                assert "error" not in msg, msg
+                answered += 1
+        mine = [e for e in b.call("downloads.list")["entries"] if e["id"] == EDGE]
+        assert len(mine) == 1, mine
+        wait_state(b, EDGE, "done", 60)
+        made = set(os.listdir(movies)) - before
+        assert len(made) == 1, f"two requests made {sorted(made)}"
+        b.call("downloads.remove", {"id": EDGE})
+        print("ok: two requests for one film make one download")
+
+        # A partial file from a version that noted nothing about it, and one
+        # whose drive is numbered differently after the computer restarted,
+        # are resumed where they stopped, not started again.
+        def forget(row):
+            del row["partDevice"], row["partInode"]
+
+        def renumber(row):
+            row["partDevice"] += 7
+
+        listed = os.path.join(home, "data", "downloads.json")
+        for rewrite in (forget, renumber):
+            control(port, throttle=300_000)
+            b.call("downloads.add", {"id": EDGE})
+            wait_for("part of Edge", lambda: (entry(b, EDGE) or {}).get("bytes", 0) > 300_000, 20)
+            b.call("downloads.pause", {"id": EDGE})
+            wait_state(b, EDGE, "paused")
+            b.stop()
+            with open(listed) as f:
+                rows = json.load(f)
+            row = next(e for e in rows if e["id"] == EDGE)
+            assert row["partInode"] and row["partDevice"], row
+            rewrite(row)
+            with open(listed, "w") as f:
+                json.dump(rows, f)
+            control(port, throttle=0)
+            asked = len(state(port)["downloads"])
+            b = Backend(binary, home, env)
+            b.call("downloads.resume", {"id": EDGE})
+            done = wait_state(b, EDGE, "done", 60)
+            ranges = [d["range"] for d in state(port)["downloads"][asked:] if d["item"] == EDGE]
+            assert ranges and all(r and int(r[6:-1]) > 0 for r in ranges), f"{rewrite.__name__}: {ranges}"
+            assert open(done["path"], "rb").read() == expected(EDGE)
+            b.call("downloads.remove", {"id": EDGE})
+        print("ok: a partial file from before the update, or after a restart, is resumed")
+
         print("downloads e2e: all passed")
     finally:
         b.stop()

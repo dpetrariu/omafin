@@ -94,6 +94,7 @@ Item {
   }
 
   component Note: Text {
+    textFormat: Text.PlainText
     color: root.theme.dim
     font.family: root.theme.font
     font.pixelSize: root.theme.small

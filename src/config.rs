@@ -130,7 +130,12 @@ impl Settings {
             Ok(bytes) => serde_json::from_slice::<Settings>(&bytes)
                 .map(Settings::normalized)
                 .unwrap_or_else(|err| {
-                    eprintln!("omafin: config unreadable, using defaults: {err}");
+                    // The next save writes over the file: what it held is kept beside it first.
+                    let kept = paths::keep_unreadable(&paths.config_file());
+                    eprintln!(
+                        "omafin: config unreadable, using defaults: {err}{}",
+                        kept.map(|k| format!("; the file is kept as {}", k.display())).unwrap_or_default()
+                    );
                     Settings::default().normalized()
                 }),
             Err(_) => Settings::default().normalized(),

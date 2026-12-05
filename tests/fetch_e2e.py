@@ -52,10 +52,29 @@ def sha256(path):
     return hashlib.sha256(open(path, "rb").read()).hexdigest()
 
 
-def check(plugin):
-    """scripts/fetch-backend.sh --check: is the pinned backend installed?"""
-    return subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), "--check"],
-                          capture_output=True, text=True, timeout=30).returncode
+# What scripts/fetch-backend.sh --check may answer: the line and the status
+# that goes with it. Anything else is a failure to find out.
+ANSWERS = {"pinned": 0, "built-here": 10, "absent": 1}
+
+
+def check(plugin, full=False):
+    """scripts/fetch-backend.sh --check: is the pinned backend installed? The
+    answer's name (or the bare status when the script could not tell); the
+    line and the status must agree."""
+    done = subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), "--check"],
+                          capture_output=True, text=True, timeout=30)
+    said = re.fullmatch(r"omafin-backend: (pinned|built-here|absent)( \S+)?\n", done.stdout)
+    if said:
+        assert ANSWERS[said.group(1)] == done.returncode, (done.stdout, done.returncode)
+        return said.group(1)
+    assert not done.stdout and done.returncode not in ANSWERS.values(), (done.stdout, done.returncode)
+    return (done.returncode, done.stderr) if full else done.returncode
+
+
+def run_checked(plugin, *args):
+    """scripts/fetch-backend.sh --run ARGS: the way the plugin starts the backend."""
+    return subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), "--run", *args],
+                          capture_output=True, text=True, timeout=30)
 
 
 def serve(folder):
@@ -157,11 +176,11 @@ def main():
         root = os.path.join(work, "a")
         os.makedirs(root)
         plugin = plugin_copy(root, pin)
-        assert check(plugin) == 1, "nothing is installed yet"
+        assert check(plugin) == "absent", "nothing is installed yet"
         h = start(binary, root, plugin, url, version)
         harnesses.append(h)
         wait_for("the backend is downloaded and running", lambda: h.ipc("ready") == "yes", 60)
-        assert check(plugin) == 0 and sha256(os.path.join(plugin, "bin", "omafin")) == sha256(binary)
+        assert check(plugin) == "pinned" and sha256(os.path.join(plugin, "bin", "omafin")) == sha256(binary)
         out = subprocess.run([os.path.join(plugin, "bin", "omafin"), "version"], capture_output=True, text=True).stdout
         assert out.startswith(f"omafin {version} "), out
         wait_for("the sign-in page", lambda: h.value("!!hooks.setup.item"), 30)
@@ -225,7 +244,9 @@ def main():
         with open(planted, "w") as f:
             f.write(f"#!/bin/sh\necho x >> {ran}\necho 'omafin {version} (planted)'\n")
         os.chmod(planted, 0o755)
-        assert check(plugin) == 1 and not os.path.exists(ran)
+        assert check(plugin) == "absent" and not os.path.exists(ran)
+        done = run_checked(plugin, "version")
+        assert done.returncode == 97 and not done.stdout and not os.path.exists(ran), (done.returncode, done.stdout)
         h = start(binary, root, plugin, url, version)
         harnesses.append(h)
         wait_for("the pinned backend replaces it", lambda: h.ipc("ready") == "yes", 60)
@@ -241,7 +262,9 @@ def main():
         plugin = plugin_copy(root, pin)
         os.makedirs(os.path.join(plugin, "bin"))
         shutil.copy(binary, os.path.join(plugin, "bin", "omafin"))
-        assert check(plugin) == 0
+        assert check(plugin) == "pinned"
+        done = run_checked(plugin, "version")
+        assert done.returncode == 0 and done.stdout.startswith(f"omafin {version} "), (done.returncode, done.stdout, done.stderr)
         h = start(binary, root, plugin, f"http://127.0.0.1:{free_port()}", version)
         harnesses.append(h)
         wait_for("the installed backend runs", lambda: h.ipc("ready") == "yes", 60)
@@ -284,7 +307,7 @@ def main():
         shutil.copy(binary, own)
         with open(os.path.join(plugin, "bin", ".built-here"), "w") as f:
             f.write(sha256(own) + "\n")
-        assert check(plugin) == 2
+        assert check(plugin) == "built-here"
         h = start(binary, root, plugin, f"http://127.0.0.1:{free_port()}", version)
         harnesses.append(h)
         wait_for("the local build runs", lambda: h.ipc("ready") == "yes", 60)
@@ -299,6 +322,7 @@ def main():
             f.write(f"#!/bin/sh\necho x >> {ran}\necho 'omafin {version} (planted)'\n")
         os.chmod(own, 0o755)
         assert check(plugin) == 5, "no pins in this copy, and not the local build"
+        assert run_checked(plugin, "version").returncode == 97 and not os.path.exists(ran)
         os.makedirs(root + "-again")
         h = start(binary, root + "-again", plugin, f"http://127.0.0.1:{free_port()}", version)
         harnesses.append(h)
@@ -306,6 +330,113 @@ def main():
         assert not os.path.exists(ran), "a backend that is neither pinned nor built here was run"
         h.stop()
         print("ok: a build made here runs; a changed file beside its note, or a target/ folder, does not")
+
+        # A check that cannot find out must not sound like a yes. Each of
+        # these used to end the script with whatever status the failing step
+        # had; an unreadable backend.sha256 made that 2, which the plugin read
+        # as "a build made here" and ran the file. Now the answer is a line
+        # and a status that agree, or neither, and --run runs nothing.
+        if os.geteuid() != 0:
+            root = os.path.join(work, "k")
+            os.makedirs(root)
+            plugin = plugin_copy(root, pin)
+            ran = os.path.join(root, "ran")
+            os.makedirs(os.path.join(plugin, "bin"))
+            planted = os.path.join(plugin, "bin", "omafin")
+            with open(planted, "w") as f:
+                f.write(f"#!/bin/sh\necho x >> {ran}\necho 'omafin {version} (planted)'\n")
+            os.chmod(planted, 0o755)
+            note = os.path.join(plugin, "bin", ".built-here")
+            pins_file = os.path.join(plugin, "backend.sha256")
+
+            def cannot_tell(what):
+                code = check(plugin)
+                assert not isinstance(code, str), f"{what}: the check answered {code}"
+                done = run_checked(plugin, "version")
+                assert done.returncode not in (0, 10) and not done.stdout, (what, done.returncode, done.stdout)
+                assert not os.path.exists(ran), f"{what}: the unchecked backend was run"
+
+            os.chmod(pins_file, 0)
+            cannot_tell("backend.sha256 cannot be read")
+            os.chmod(pins_file, 0o644)
+            with open(note, "w") as f:
+                f.write(sha256(planted) + "\n")
+            os.chmod(note, 0)
+            assert check(plugin) == "absent", "a note that cannot be read is no note"
+            assert run_checked(plugin, "version").returncode == 97 and not os.path.exists(ran)
+            os.chmod(note, 0o644)
+            os.chmod(planted, 0o311)  # runs, but cannot be read to be compared
+            assert check(plugin) == "absent"
+            assert run_checked(plugin, "version").returncode == 97 and not os.path.exists(ran)
+            os.chmod(planted, 0o755)
+            os.chmod(os.path.join(plugin, "manifest.json"), 0)
+            done = subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), "--run", "version"],
+                                  capture_output=True, text=True, timeout=30)
+            assert done.returncode not in (0, 10) and not os.path.exists(ran), done.returncode
+            os.chmod(os.path.join(plugin, "manifest.json"), 0o644)
+            # A build made here whose checksum cannot be taken is not one:
+            # the note is right, and the tool that would confirm it is broken.
+            for body in ("exit 2", "exit 0", "echo not-a-checksum"):
+                broken = os.path.join(root, "broken")
+                shutil.rmtree(broken, ignore_errors=True)
+                os.makedirs(broken)
+                with open(os.path.join(broken, "sha256sum"), "w") as f:
+                    f.write(f"#!/bin/sh\n{body}\n")
+                os.chmod(os.path.join(broken, "sha256sum"), 0o755)
+                env = dict(os.environ, PATH=broken + os.pathsep + os.environ["PATH"])
+                for mode in ("--check", "--run"):
+                    done = subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), mode, *(["version"] if mode == "--run" else [])],
+                                          env=env, capture_output=True, text=True, timeout=30)
+                    yes = re.search(r"pinned|built-here", done.stdout)
+                    assert done.returncode not in (0, 10) and not yes, ("noted build", body, mode, done.returncode, done.stdout)
+                assert not os.path.exists(ran), "a broken sha256sum let a build that could not be compared run"
+            assert check(plugin) == "built-here", "with its tools working, the noted build is one"
+            os.remove(note)  # from here on the file is nobody's build
+            # A tool the check relies on that fails or says nothing: here
+            # sha256sum and awk, each standing in for any step going wrong.
+            for tool, body in (("sha256sum", "exit 2"), ("sha256sum", "exit 0"), ("awk", "exit 2"), ("cat", "exit 2")):
+                broken = os.path.join(root, "broken")
+                shutil.rmtree(broken, ignore_errors=True)
+                os.makedirs(broken)
+                with open(os.path.join(broken, tool), "w") as f:
+                    f.write(f"#!/bin/sh\n{body}\n")
+                os.chmod(os.path.join(broken, tool), 0o755)
+                env = dict(os.environ, PATH=broken + os.pathsep + os.environ["PATH"])
+                for mode in ("--check", "--run"):
+                    done = subprocess.run([os.path.join(plugin, "scripts", "fetch-backend.sh"), mode, *(["version"] if mode == "--run" else [])],
+                                          env=env, capture_output=True, text=True, timeout=30)
+                    yes = re.search(r"pinned|built-here", done.stdout)
+                    assert done.returncode not in (0, 10) and not yes, (tool, body, mode, done.returncode, done.stdout)
+                assert not os.path.exists(ran), f"a broken {tool} let the unchecked backend run"
+            # The same through the plugin: with backend.sha256 unreadable the
+            # window reports a failure; it neither runs the file nor downloads.
+            os.chmod(pins_file, 0)
+            h = start(binary, root, plugin, url, version)
+            harnesses.append(h)
+            wait_for("the failed check is reported", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 60)
+            assert "cannot be read" in h.ipc("js", "service.backendMessage"), h.ipc("js", "service.backendMessage")
+            time.sleep(1)
+            assert not os.path.exists(ran) and open(planted).read().startswith("#!/bin/sh"), "the unchecked backend was run or replaced"
+            h.stop()
+            os.chmod(pins_file, 0o644)
+            # A check script that exits with a yes status but does not say so
+            # (or says so with the wrong status) is not believed either.
+            for body in ("exit 0", "exit 10", "echo 'omafin-backend: built-here'; exit 0", "echo 'omafin-backend: pinned 0.0.0'; exit 0"):
+                sub = os.path.join(root, "x" + str(abs(hash(body))))
+                os.makedirs(sub)
+                copy = plugin_copy(sub, pin)
+                os.makedirs(os.path.join(copy, "bin"))
+                shutil.copy(planted, os.path.join(copy, "bin", "omafin"))
+                with open(os.path.join(copy, "scripts", "fetch-backend.sh"), "w") as f:
+                    # Believed, the plugin would go on to --run: that leaves a mark.
+                    f.write(f"#!/usr/bin/env bash\n[[ $1 == --run ]] && echo x >> {ran}\n[[ $1 == --check ]] || exit 97\n{body}\n")
+                h = start(binary, sub, copy, url, version)
+                harnesses.append(h)
+                wait_for("the answer is not believed", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 60)
+                time.sleep(0.5)
+                assert not os.path.exists(ran), f"'{body}' was taken for a verified backend"
+                h.stop()
+            print("ok: a check that fails to find out is never taken for a verified backend")
 
         # A fetch that reports success but leaves something else in bin/:
         # reported once, not downloaded again and again.
@@ -315,7 +446,7 @@ def main():
         script = os.path.join(plugin, "scripts", "fetch-backend.sh")
         count = os.path.join(root, "fetches")
         with open(script, "w") as f:
-            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && exit 1\necho x >> {count}\nexit 0\n")
+            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && {{ echo 'omafin-backend: absent'; exit 1; }}\necho x >> {count}\nexit 0\n")
         h = start(binary, root, plugin, url, version)
         harnesses.append(h)
         wait_for("the mismatch is reported", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 60)
@@ -366,7 +497,7 @@ def main():
         script = os.path.join(plugin, "scripts", "fetch-backend.sh")
         marker = os.path.join(root, "fetch.pid")
         with open(script, "w") as f:
-            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && exit 1\necho $$ > {marker}\nexec sleep 600\n")
+            f.write(f"#!/usr/bin/env bash\n[[ $1 == --check ]] && {{ echo 'omafin-backend: absent'; exit 1; }}\necho $$ > {marker}\nexec sleep 600\n")
         h = start(binary, root, plugin, f"{hostile_url}/slow", version, OMAFIN_FETCH_MAX_SECONDS="1")
         harnesses.append(h)
         wait_for("the watchdog gives up", lambda: h.ipc("js", "service ? service.backendState : ''") == "failed", 40)

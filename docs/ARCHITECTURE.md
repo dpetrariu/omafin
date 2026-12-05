@@ -6,6 +6,7 @@ Omafin follows Omamail's and Omamich's split: QML owns presentation and interact
 
 - `ui/Service.qml` — constructed by the shell at startup and kept for its life. Starts `bin/omafin serve`, holds settings, the account, the server and its libraries, builds image and media URLs, and hears `playback.changed` when mpv plays or stops.
 - `ui/BarWidget.qml` — the bar icon. A dot while mpv plays something Omafin started; the urgent colour when the server cannot be reached.
+- `ui/Panel.qml` — what the shell loads as the panel: it holds `App.qml` and offers `open`, `close` and `navigate`, the only functions other programs can call through the shell.
 - `ui/App.qml` — the window. Owns where you are (section, page stack, history), the key context, the player, and what every action does (open, play, mark watched, favourite, menus). Views draw and report.
 
 ## Backend (`src/`)

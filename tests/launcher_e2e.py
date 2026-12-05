@@ -10,6 +10,8 @@ import os
 import shutil
 import subprocess
 import tempfile
+import threading
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(HERE)
@@ -174,6 +176,95 @@ def main():
             os.chmod(first, 0o600)
             assert read(first) == b"private\n"
             print("ok: an unreadable file is kept")
+
+        # Names a staging file could be given are no way in: links lying
+        # under them (the names earlier versions staged through) are neither
+        # followed nor replaced with something that is.
+        data = os.path.join(work, "g")
+        victim = os.path.join(work, "victim")
+        write(victim, b"not yours\n")
+        traps = [os.path.join(data, NAME, "launcher.sha256.new")]
+        for target in targets:
+            folder, base = os.path.split(os.path.join(data, target))
+            traps.append(os.path.join(folder, f".{base}.new"))
+        for trap in traps:
+            os.makedirs(os.path.dirname(trap), exist_ok=True)
+            os.symlink(victim, trap)
+        out, err = run(data)
+        assert out == "installed" and not err, (out, err)
+        run(data, "--remove")
+        run(data)
+        assert read(victim) == b"not yours\n", "a staging name was written through a link"
+        assert all(os.path.islink(t) for t in traps)
+        # The record itself as a link to somebody's list: not believed, not written through.
+        os.remove(record := os.path.join(data, NAME, "launcher.sha256"))
+        first = os.path.join(data, targets[0])
+        write(first, b"mine\n")
+        write(victim, f"{sha(b'mine' + bytes([10]))}  {first}\n".encode())
+        listed_elsewhere = read(victim)
+        os.symlink(victim, record)
+        out, err = run(data)
+        assert read(first) == b"mine\n" and first in err, "a record behind a link was believed"
+        assert read(victim) == listed_elsewhere, "the record was written through a link"
+        leftovers = [n for folder in {os.path.dirname(os.path.join(data, t)) for t in targets} | {os.path.join(data, NAME)}
+                     for n in os.listdir(folder) if n.startswith(f".{NAME}-") and not n.endswith(".new")]
+        assert not leftovers, leftovers
+        print("ok: staging names and the record are never followed through a link")
+
+        # Somebody saves their own entry at the very moment the script is
+        # replacing an old one of Omafin's. Their file must survive every
+        # time: the script judges the file it took out of place, not the one
+        # it looked at a moment earlier. An old Omafin entry is put back
+        # and overwritten by "the person" as fast as possible while the script
+        # runs in a loop.
+        data = os.path.join(work, "h")
+        run(data)
+        first = os.path.join(data, targets[0])
+        record = os.path.join(data, NAME, "launcher.sha256")
+        old = b"[Desktop Entry]\nName=An older Omafin\n"
+        keep = [l for l in open(record).read().splitlines() if not l.endswith("  " + first)]
+        lost = []
+        stop = threading.Event()
+
+        def person():
+            n = 0
+            scratch = os.path.join(work, "h-scratch")
+            while not stop.is_set():
+                n += 1
+                # The record says the old entry is Omafin's...
+                with open(record + ".test", "w") as f:
+                    f.write("\n".join(keep + [f"{sha(old)}  {first}"]) + "\n")
+                os.replace(record + ".test", record)
+                write(scratch, old)
+                os.replace(scratch, first)
+                time.sleep(0.002)
+                # ...and then the person saves their own over it.
+                mine = f"mine {n}\n".encode()
+                write(scratch, mine)
+                os.replace(scratch, first)
+                time.sleep(0.01)
+                # Theirs must still be there (it may be out of place for an instant).
+                for _ in range(200):
+                    try:
+                        if read(first) == mine:
+                            break
+                    except FileNotFoundError:
+                        pass
+                    time.sleep(0.005)
+                else:
+                    lost.append(n)
+
+        thread = threading.Thread(target=person)
+        thread.start()
+        try:
+            until = time.monotonic() + 3
+            while time.monotonic() < until:
+                run(data)
+        finally:
+            stop.set()
+            thread.join()
+        assert not lost, f"the person's entry was replaced {len(lost)} times"
+        print("ok: an entry saved while the script runs is never replaced")
 
         # Removal takes what is Omafin's and leaves the rest.
         data = os.path.join(work, "c")

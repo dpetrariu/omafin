@@ -73,9 +73,10 @@ Item {
     return "ok"
   }
 
-  // `omarchy-shell shell call dpetrariu.omafin screenshot /path.png` saves what the
-  // window shows, for bug reports and the UI tests.
+  // Saves what the window shows; for the off-screen UI tests, which reach
+  // it through the test shell. Panel.qml does not pass it on.
   function screenshot(path) {
+    if (!service || !service.developmentBinary) return "refused"
     var target = String(path || "")
     if (target.indexOf("/") !== 0 || !/\.png$/.test(target)) return "refused"
     frame.grabToImage(function(result) { result.saveToFile(target) })

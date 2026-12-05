@@ -64,7 +64,7 @@ async fn serve() -> ExitCode {
 async fn check() -> ExitCode {
     let paths = paths::Paths::from_env();
     let settings = config::Settings::load(&paths);
-    let Some(token) = secrets::load(&paths).await else {
+    let Some((token, _)) = secrets::load(&paths).await else {
         eprintln!("Not signed in. Open Omafin and sign in to your Jellyfin server.");
         return ExitCode::FAILURE;
     };
