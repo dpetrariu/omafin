@@ -29,12 +29,12 @@ Your [Jellyfin](https://jellyfin.org) films and shows in a native Omarchy window
 You need [Omarchy](https://omarchy.org) 4 or later and a Jellyfin server (10.9 or newer; tested against 12.2). mpv is optional (`sudo pacman -S mpv`).
 
 <!-- install:begin -->
-These lines install Omafin 0.1.9. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
+These lines install Omafin 0.1.10. They download the installer from one exact commit, check it against its checksum, and run it only if it matches:
 
 ```bash
-curl -fsSL -o omafin-install.sh https://raw.githubusercontent.com/dpetrariu/omafin/b53dd6433de475d3d239de757353e470e650a47c/install.sh
-echo "56663cd466880f3241feca59c5f88e0a950ec54376341b7b6470fbe705b48316  omafin-install.sh" | sha256sum --check \
-  && OMAFIN_COMMIT=b53dd6433de475d3d239de757353e470e650a47c bash omafin-install.sh
+curl -fsSL -o omafin-install.sh https://raw.githubusercontent.com/dpetrariu/omafin/c74bf0e0620a267509274db81f70c5a1152e5d71/install.sh
+echo "a238b324e758102cce55c5eefb095783f23a55dc1f5ce0a08ffbd2b2cc40c8fa  omafin-install.sh" | sha256sum --check \
+  && OMAFIN_COMMIT=c74bf0e0620a267509274db81f70c5a1152e5d71 bash omafin-install.sh
 ```
 
 Prefer to look first? Clone that same commit and run the installer from the checkout, which then installs from that folder:
@@ -42,7 +42,7 @@ Prefer to look first? Clone that same commit and run the installer from the chec
 ```bash
 git clone https://github.com/dpetrariu/omafin.git
 cd omafin
-git checkout --detach b53dd6433de475d3d239de757353e470e650a47c
+git checkout --detach c74bf0e0620a267509274db81f70c5a1152e5d71
 ./install.sh
 ```
 <!-- install:end -->
