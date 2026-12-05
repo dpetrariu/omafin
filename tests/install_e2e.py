@@ -349,8 +349,12 @@ def main():
         assert as_it_was(noted)
         print("ok: a folder with anything of the person's own in it is not replaced")
 
-        # A folder left by an install that was killed is cleared by the next.
-        os.makedirs(os.path.join(os.path.dirname(code), f".{NAME}-install.killed00", "bin"))
+        # A folder that looks like the leftover of a killed install is
+        # pointed out, never removed: its name alone does not make it one.
+        stray = os.path.join(os.path.dirname(code), f".{NAME}-install.killed00")
+        os.makedirs(os.path.join(stray, "bin"))
+        with open(os.path.join(stray, "bin", "keep"), "w") as f:
+            f.write("whose?")
 
         # And one that works: the commit, the backend built from it and its
         # note arrive together, and the plugin's own check accepts the build.
@@ -358,6 +362,8 @@ def main():
         assert done.returncode == 0, (done.stdout, done.stderr)
         assert git(code, "rev-parse", "HEAD") == unpinned and open(os.path.join(code, "bin", NAME)).read() == "#!/bin/sh\necho built here\n"
         assert open(note).read() == sha256(os.path.join(code, "bin", NAME)) + "\n"
+        assert open(os.path.join(stray, "bin", "keep")).read() == "whose?" and "can be removed" in done.stderr, done.stderr
+        shutil.rmtree(stray)
         assert sorted(os.listdir(os.path.join(code, "bin"))) == [".built-here", NAME] and not os.listdir(tmp) and not leftovers()
         assert not os.path.exists(os.path.join(code, "target")) and git(code, "status", "--porcelain") == ""
         check = subprocess.run(["bash", os.path.join(code, "scripts", "fetch-backend.sh"), "--check"], capture_output=True, text=True)

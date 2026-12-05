@@ -223,10 +223,12 @@ if ! $in_checkout; then
   fi
   [[ "$commit" =~ ^[0-9a-f]{40}$ ]] || fail "OMAFIN_COMMIT must be a full 40-character commit SHA."
   beside="$(dirname "$dir")"
-  # Folders a run that was killed left behind (the lock says none is at work).
+  # A run that was killed can have left its folder behind. Nothing says for
+  # certain that a folder of that name is one, so none is removed here: it is
+  # only pointed out.
   for left in "$beside"/.omafin-install.*; do
-    if [[ -d "$left" && ! -L "$left" ]]; then
-      rm -rf "$left" || fail "Could not clear $left, which an earlier install left behind."
+    if [[ -e "$left" || -L "$left" ]]; then
+      echo "Note: $left looks like the leftover of an install that was stopped; it is not used and can be removed." >&2
     fi
   done
   if [[ -d "$dir/.git" ]]; then
