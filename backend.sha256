@@ -1,8 +1,8 @@
-# The prebuilt backends of v0.1.9, as the Release workflow built them from build-v0.1.9 (5c73389).
+# The prebuilt backends of v0.1.10, as the Release workflow built them from build-v0.1.10 (d30e6f0).
 # For each machine: the release archive, and the binary inside it. scripts/fetch-backend.sh
 # installs a download only if both match, and uses an installed backend only if it matches
 # the binary's line. scripts/release.sh writes this file after each release.
-cb583ef974c193abdcd5af9fe68d54eee5750fe478d0b3759a63d261861e7177  omafin-0.1.9-linux-aarch64.tar.gz
-14ce64a9743176aded2d325ed2a438d1d5fb45d074b2c7c9226e44ce5b224790  omafin-0.1.9-linux-aarch64
-f181d4c0067afae1c9355189e31c85ab55054da08e536c05e212bb9350315010  omafin-0.1.9-linux-x86_64.tar.gz
-002ee8756ee5ae1a22cbe3fe8f2d0022c883c27042986b56f8ad388102f2372e  omafin-0.1.9-linux-x86_64
+20b1794d349763ee71306652561bea9a8d93555d25609bc6b652b366f3ef6ad5  omafin-0.1.10-linux-aarch64.tar.gz
+d2a9ad8d74355a7a3534af315194cd12c3ffa5818a4a88df39c98b676e7a959a  omafin-0.1.10-linux-aarch64
+3eb116c85ef47bf0d89ef0a67b48e960d4c4f657da59e50683fc3663ab80a70d  omafin-0.1.10-linux-x86_64.tar.gz
+27a81220020c3cf6974d07a5017e90bad4d837fb723f9d0dd3ff8d70a3f93465  omafin-0.1.10-linux-x86_64
