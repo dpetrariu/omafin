@@ -1428,6 +1428,12 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
             app.downloads.save();
             (file, len)
         }
+        Ok(Part::Foreign) if (entry.part_device, entry.part_inode) == (0, 0) => {
+            return Outcome::Fail(format!(
+                "{} is there already, and nothing says this download wrote it (an earlier version of Omafin kept no note); it is left as it is. Remove it to download again",
+                part.display()
+            ));
+        }
         Ok(Part::Foreign) => {
             return Outcome::Fail(format!("{} is not the file Omafin was writing; it is left as it is", part.display()));
         }
@@ -1715,8 +1721,8 @@ enum Part {
 /// the download made it counts as its own; it is opened without following
 /// a link and compared by what the handle leads to, so a file swapped in
 /// under the name is noticed, not written to. A download from an earlier
-/// version noted nothing: its `.part` is taken over once, if it is an
-/// ordinary file, and noted from then on.
+/// version noted nothing, so nothing shows that a `.part` under its name is
+/// the one it wrote: that file is not Omafin's to write to either.
 fn open_part(entry: &Entry) -> std::io::Result<Part> {
     use std::os::unix::fs::OpenOptionsExt;
     let part = entry.part();
@@ -1730,7 +1736,7 @@ fn open_part(entry: &Entry) -> std::io::Result<Part> {
             let id = file_id(&meta);
             if id == known {
                 Ok(Part::Ours(file, meta.len()))
-            } else if known == (0, 0) || id.1 == known.1 {
+            } else if known != (0, 0) && id.1 == known.1 {
                 // A device number does not outlive a restart on every
                 // filesystem (btrfs subvolumes, USB drives); the file's own
                 // number on its drive does.
@@ -1755,12 +1761,9 @@ fn open_part(entry: &Entry) -> std::io::Result<Part> {
 fn remove_part(entry: &Entry) {
     let part = entry.part();
     let known = (entry.part_device, entry.part_inode);
-    let ours = if known == (0, 0) {
-        // From an earlier version, which noted nothing: an ordinary file only.
-        std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file())
-    } else {
-        std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file() && file_id(&m).1 == known.1)
-    };
+    // Nothing noted (a download from an earlier version, or one that never
+    // made its file): nothing here is known to be the download's.
+    let ours = known != (0, 0) && std::fs::symlink_metadata(&part).is_ok_and(|m| m.file_type().is_file() && file_id(&m).1 == known.1);
     if ours {
         let _ = std::fs::remove_file(&part);
     }
@@ -1957,7 +1960,11 @@ fn tidy_metadata(meta: &str) {
     if !meta.is_dir() {
         return;
     }
-    let _ = private_dir(meta);
+    // A folder reached through a link is not one Omafin made: nothing in it
+    // is read or rewritten.
+    if private_dir(meta).is_err() {
+        return;
+    }
     let item = meta.join("item.json");
     if let Some(value) = read_json(&item) {
         if value.get("UserData").is_some() {
@@ -2090,6 +2097,22 @@ mod tests {
         assert!(saved.get("UserData").is_none());
         assert_eq!(saved["Name"], "Pilot");
         assert_eq!((mode(&item), mode(&meta)), (0o600, 0o700));
+        // The same sidecar behind a link, in the place of the folder or of
+        // `.omafin`: left exactly as it is.
+        let record = br#"{"Id":"a","UserData":{"PlayCount":3}}"#;
+        let elsewhere = dir.path().join("elsewhere/S01E02 - Next");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        std::fs::write(elsewhere.join("item.json"), record).unwrap();
+        std::fs::set_permissions(&elsewhere, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let linked = season.join(".omafin/S01E02 - Next");
+        std::os::unix::fs::symlink(&elsewhere, &linked).unwrap();
+        tidy_metadata(&linked.to_string_lossy());
+        let other = dir.path().join("Season 02");
+        std::fs::create_dir_all(&other).unwrap();
+        std::os::unix::fs::symlink(dir.path().join("elsewhere"), other.join(".omafin")).unwrap();
+        tidy_metadata(&other.join(".omafin/S01E02 - Next").to_string_lossy());
+        assert_eq!(std::fs::read(elsewhere.join("item.json")).unwrap(), record);
+        assert_eq!(mode(&elsewhere), 0o755);
     }
 
     #[test]
@@ -2181,6 +2204,12 @@ mod tests {
         std::fs::write(entry.part(), b"someone's partial file").unwrap();
         assert!(matches!(open_part(&entry).unwrap(), Part::Foreign));
         remove_part(&entry);
+        assert_eq!(std::fs::read(entry.part()).unwrap(), b"someone's partial file");
+        // A download that noted nothing (an earlier version's) owns no file
+        // found under its name: not resumed, not truncated, not removed.
+        let unnoted = Entry { part_device: 0, part_inode: 0, ..entry.clone() };
+        assert!(matches!(open_part(&unnoted).unwrap(), Part::Foreign));
+        remove_part(&unnoted);
         assert_eq!(std::fs::read(entry.part()).unwrap(), b"someone's partial file");
         // A link under the name is not followed.
         std::fs::remove_file(entry.part()).unwrap();

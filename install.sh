@@ -119,9 +119,25 @@ checksum() {
 
 # Until the new commit and its backend are both in place, leaving this script
 # puts back what was there: the commit that was checked out, or no folder at
-# all if this run made it.
+# all if this run made it. A build is made in the new commit's code, so the
+# backend that was there (and the note that says it was built here) is kept
+# aside first and comes back with the commit: the two are never left from
+# different versions.
+kept=""
 stage=""
 into=""
+# Each of the two files as it was: put back by one rename, or removed if there
+# was none.
+restore_backend() {
+  local file
+  for file in omafin .built-here; do
+    if [[ -f "$kept/$file" ]]; then
+      cp -p "$kept/$file" "$dir/bin/.$file.back" && mv -fT "$dir/bin/.$file.back" "$dir/bin/$file" || return 1
+    else
+      rm -f "$dir/bin/$file" || return 1
+    fi
+  done
+}
 created=false
 moved=false
 previous=""
@@ -131,6 +147,12 @@ undo() {
   local status=$?
   [[ -z "$stage" ]] || rm -rf "$stage"
   [[ -z "$into" ]] || rm -rf "$into"
+  if ! $settled && ! $created && [[ -n "$kept" ]] && ! restore_backend; then
+    rm -rf "$kept"
+    echo "Could not put the backend in $dir/bin back as it was; run the installer again." >&2
+    exit "$status"
+  fi
+  [[ -z "$kept" ]] || rm -rf "$kept"
   if ! $settled; then
     if $created; then
       rm -rf "$dir"
@@ -233,6 +255,12 @@ if [[ "$dir" != "$here" ]]; then
     settled=true
     rm -f "$dir/bin/.built-here"
   else
+    kept="$(mktemp -d)"
+    for file in omafin .built-here; do
+      if [[ -f "$dir/bin/$file" && ! -L "$dir/bin/$file" ]]; then
+        cp -p "$dir/bin/$file" "$kept/$file" || fail "Could not set the installed backend aside before building."
+      fi
+    done
     build_backend install
     settled=true
   fi

@@ -408,9 +408,11 @@ def main():
         b.call("downloads.remove", {"id": EDGE})
         print("ok: two requests for one film make one download")
 
-        # A partial file from a version that noted nothing about it, and one
-        # whose drive is numbered differently after the computer restarted,
-        # are resumed where they stopped, not started again.
+        # A partial file whose drive is numbered differently after the
+        # computer restarted is still the download's own, and is resumed where
+        # it stopped. One from a version that noted nothing about its file
+        # cannot be told from somebody else's: it is neither written to nor
+        # removed, and the download says so.
         def forget(row):
             del row["partDevice"], row["partInode"]
 
@@ -418,12 +420,12 @@ def main():
             row["partDevice"] += 7
 
         listed = os.path.join(home, "data", "downloads.json")
-        for rewrite in (forget, renumber):
+        for rewrite in (renumber, forget):
             control(port, throttle=300_000)
             b.call("downloads.add", {"id": EDGE})
             wait_for("part of Edge", lambda: (entry(b, EDGE) or {}).get("bytes", 0) > 300_000, 20)
             b.call("downloads.pause", {"id": EDGE})
-            wait_state(b, EDGE, "paused")
+            paused = wait_state(b, EDGE, "paused")
             b.stop()
             with open(listed) as f:
                 rows = json.load(f)
@@ -435,13 +437,24 @@ def main():
             control(port, throttle=0)
             asked = len(state(port)["downloads"])
             b = Backend(binary, home, env)
+            if rewrite is renumber:
+                b.call("downloads.resume", {"id": EDGE})
+                done = wait_state(b, EDGE, "done", 60)
+                ranges = [d["range"] for d in state(port)["downloads"][asked:] if d["item"] == EDGE]
+                assert ranges and all(r and int(r[6:-1]) > 0 for r in ranges), ranges
+                assert open(done["path"], "rb").read() == expected(EDGE)
+                b.call("downloads.remove", {"id": EDGE})
+                continue
+            part = os.path.join(row["folder"], row["file"] + ".part")
+            was = open(part, "rb").read()
             b.call("downloads.resume", {"id": EDGE})
-            done = wait_state(b, EDGE, "done", 60)
-            ranges = [d["range"] for d in state(port)["downloads"][asked:] if d["item"] == EDGE]
-            assert ranges and all(r and int(r[6:-1]) > 0 for r in ranges), f"{rewrite.__name__}: {ranges}"
-            assert open(done["path"], "rb").read() == expected(EDGE)
-            b.call("downloads.remove", {"id": EDGE})
-        print("ok: a partial file from before the update, or after a restart, is resumed")
+            failed = wait_state(b, EDGE, "failed", 30)
+            assert "left as it is" in failed["error"], failed
+            assert not [d for d in state(port)["downloads"][asked:] if d["item"] == EDGE], "the film was asked for"
+            b.call("downloads.cancel", {"id": EDGE})
+            assert open(part, "rb").read() == was, "a partial file nothing says is Omafin's was changed"
+            os.remove(part)
+        print("ok: a partial file is resumed after a restart; one from before the update is left alone")
 
         print("downloads e2e: all passed")
     finally:

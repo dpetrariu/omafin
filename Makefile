@@ -10,10 +10,17 @@ build:
 # The plugin runs bin/omafin from its own folder. A build made here is not
 # one of the releases pinned in backend.sha256, so its checksum is noted beside
 # it: the plugin runs a backend only if it is a pinned one or matches that note.
+# Both are made beside their names and renamed into place, the old note going
+# first: stopped anywhere, what is left is a backend with its own note or one
+# with none (which the plugin does not run), never one with another's note.
 install: build
 	mkdir -p bin
-	install -m 755 target/release/omafin $(BIN)
-	sha256sum < $(BIN) | cut -d' ' -f1 > bin/.built-here
+	install -m 755 target/release/omafin bin/.backend.new
+	sha256sum < bin/.backend.new | cut -d' ' -f1 > bin/.built-here.new
+	grep -qx '[0-9a-f]\{64\}' bin/.built-here.new
+	rm -f bin/.built-here
+	mv -fT bin/.backend.new $(BIN)
+	mv -fT bin/.built-here.new bin/.built-here
 
 # Point Omarchy at this checkout and enable the plugin (bar widget, service, window).
 link: install

@@ -219,6 +219,34 @@ def main():
         git(origin, "reset", "--quiet", "--hard", pinned)
         print("ok: an update that cannot finish leaves the installed commit and backend as they were")
 
+        # ...and an update with --build whose build stops after it has put a
+        # new backend, and its note, into bin/: the commit goes back, and so
+        # do the backend and the note that were there (or the lack of one).
+        # They used to stay, a build of one version beside another's code.
+        breaks = os.path.join(work, "breaks")
+        os.makedirs(breaks)
+        with open(os.path.join(breaks, "make"), "w") as f:
+            f.write('#!/bin/sh\n[ "$1" = -C ] || exit 2\nmkdir -p "$2/bin"\necho half-built > "$2/bin/%s"\n'
+                    'echo %s > "$2/bin/.built-here"\nexit 1\n' % (NAME, "2" * 64))
+        with open(os.path.join(breaks, "cargo"), "w") as f:
+            f.write("#!/bin/sh\nexit 0\n")
+        for tool in ("make", "cargo"):
+            os.chmod(os.path.join(breaks, tool), 0o755)
+        path = breaks + os.pathsep + fakebin + os.pathsep + os.environ["PATH"]
+        note = os.path.join(code, "bin", ".built-here")
+        for noted in (None, sha256(os.path.join(code, "bin", NAME)) + "\n"):
+            if noted:
+                with open(note, "w") as f:
+                    f.write(noted)
+            done, called = install(home, "--no-restart", "--build", PATH=path, **{f"{ENV}_COMMIT": unpinned})
+            assert done.returncode != 0 and "as it was before" in done.stderr, (done.stdout, done.stderr)
+            assert (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before, "a failed build left its backend"
+            assert (open(note).read() if os.path.exists(note) else None) == noted, "a failed build left its note"
+            assert sorted(os.listdir(os.path.join(code, "bin"))) == sorted([NAME] + ([".built-here"] if noted else []))
+            assert os.access(os.path.join(code, "bin", NAME), os.X_OK) and "sudo" not in called
+        os.remove(note)
+        print("ok: a build that fails part-way puts back the commit, the backend and its note together")
+
         # A checkout with a build of its own (make install's note beside the
         # backend), and no tools to build with: running ./install.sh there
         # asks for no password and installs no package. It used to take the
