@@ -16,6 +16,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fetch_e2e import make_release, serve, sha256  # noqa: E402
@@ -95,6 +96,7 @@ def main():
         git(origin, "config", "uploadpack.allowAnySHA1InWant", "true")
         with open(os.path.join(origin, "backend.sha256"), "w") as f:
             f.write("# nothing pinned\n")
+        git(origin, "commit", "--quiet", "--allow-empty", "-m", "before")  # as on GitHub, no release is the first commit
         git(origin, "add", "-A")
         git(origin, "commit", "--quiet", "-m", "unpinned")
         unpinned = git(origin, "rev-parse", "HEAD")
@@ -219,33 +221,152 @@ def main():
         git(origin, "reset", "--quiet", "--hard", pinned)
         print("ok: an update that cannot finish leaves the installed commit and backend as they were")
 
-        # ...and an update with --build whose build stops after it has put a
-        # new backend, and its note, into bin/: the commit goes back, and so
-        # do the backend and the note that were there (or the lack of one).
-        # They used to stay, a build of one version beside another's code.
-        breaks = os.path.join(work, "breaks")
-        os.makedirs(breaks)
-        with open(os.path.join(breaks, "make"), "w") as f:
-            f.write('#!/bin/sh\n[ "$1" = -C ] || exit 2\nmkdir -p "$2/bin"\necho half-built > "$2/bin/%s"\n'
-                    'echo %s > "$2/bin/.built-here"\nexit 1\n' % (NAME, "2" * 64))
-        with open(os.path.join(breaks, "cargo"), "w") as f:
-            f.write("#!/bin/sh\nexit 0\n")
-        for tool in ("make", "cargo"):
-            os.chmod(os.path.join(breaks, tool), 0o755)
-        path = breaks + os.pathsep + fakebin + os.pathsep + os.environ["PATH"]
+        # Updates with --build. The commit is built in a folder of the run,
+        # so a build that fails, whatever it wrote, leaves the installed
+        # plugin alone: commit, backend and its note (or the lack of one).
+        real_mv = shutil.which("mv")
+        started = os.path.join(work, "build-started")
+        good_make = ('#!/bin/sh\n[ "$1" = -C ] || exit 2\ntouch %s\n%%s\nmkdir -p "$2/bin"\nprintf "#!/bin/sh\\necho built here\\n" > "$2/bin/%s"\n'
+                     'chmod 755 "$2/bin/%s"\nsha256sum < "$2/bin/%s" | cut -d" " -f1 > "$2/bin/.built-here"\n%%s\n' % (started, NAME, NAME, NAME))
+
+        def tools(name, make, mv_fails=None):  # a PATH with this make, and an mv that fails for one target
+            where = os.path.join(work, name)
+            os.makedirs(where)
+            with open(os.path.join(where, "make"), "w") as f:
+                f.write(make)
+            with open(os.path.join(where, "cargo"), "w") as f:
+                f.write("#!/bin/sh\nexit 0\n")
+            if mv_fails:
+                with open(os.path.join(where, "mv"), "w") as f:
+                    f.write('#!/bin/sh\ncase "$1" in %s) exit 1 ;; esac\nexec %s "$@"\n' % (mv_fails, real_mv))
+            for tool in os.listdir(where):
+                os.chmod(os.path.join(where, tool), 0o755)
+            return where + os.pathsep + fakebin + os.pathsep + os.environ["PATH"]
+
         note = os.path.join(code, "bin", ".built-here")
+        tmp = os.path.join(home, "tmp")
+
+        def leftovers():
+            return [n for n in os.listdir(os.path.dirname(code)) if n.startswith(f".{NAME}-install.")]
+
+        def as_it_was(noted):
+            return (not leftovers() and (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before
+                    and (open(note).read() if os.path.exists(note) else None) == noted
+                    and sorted(os.listdir(os.path.join(code, "bin"))) == sorted([NAME] + ([".built-here"] if noted else []))
+                    and os.access(os.path.join(code, "bin", NAME), os.X_OK) and not os.listdir(tmp)
+                    and git(code, "status", "--porcelain") == tree)
+
+        os.makedirs(os.path.join(code, "target"), exist_ok=True)  # cargo's folder, as after any build
+        tree = git(code, "status", "--porcelain")
         for noted in (None, sha256(os.path.join(code, "bin", NAME)) + "\n"):
             if noted:
                 with open(note, "w") as f:
                     f.write(noted)
-            done, called = install(home, "--no-restart", "--build", PATH=path, **{f"{ENV}_COMMIT": unpinned})
-            assert done.returncode != 0 and "as it was before" in done.stderr, (done.stdout, done.stderr)
-            assert (git(code, "rev-parse", "HEAD"), sha256(os.path.join(code, "bin", NAME))) == before, "a failed build left its backend"
-            assert (open(note).read() if os.path.exists(note) else None) == noted, "a failed build left its note"
-            assert sorted(os.listdir(os.path.join(code, "bin"))) == sorted([NAME] + ([".built-here"] if noted else []))
-            assert os.access(os.path.join(code, "bin", NAME), os.X_OK) and "sudo" not in called
-        os.remove(note)
-        print("ok: a build that fails part-way puts back the commit, the backend and its note together")
+            failures = {
+                "the build fails": tools(f"fails-{bool(noted)}", good_make % ("", "exit 1")),
+                "the build leaves no backend": tools(f"empty-{bool(noted)}", "#!/bin/sh\nexit 0\n"),
+                "the folders cannot exchange names": tools(f"no-exchange-{bool(noted)}", good_make % ("", ""), mv_fails="--exchange"),
+            }
+            for what, path in failures.items():
+                done, called = install(home, "--no-restart", "--build", PATH=path, **{f"{ENV}_COMMIT": unpinned})
+                assert done.returncode != 0, (what, done.stdout)
+                assert as_it_was(noted), (what, noted, done.stderr, os.listdir(os.path.join(code, "bin")), os.listdir(tmp))
+                assert "as it was before" in done.stderr and "sudo" not in called, (what, done.stderr, called)
+        print("ok: an update with --build that fails, in the build or in the exchange, leaves commit, backend and note as they were")
+
+        # The installer stopped (SIGTERM) while the build runs: it waits for
+        # the build to end before it clears up, so nothing of it is still
+        # running afterwards; and stopped a second time while it clears up, it
+        # still finishes.
+        os.remove(started) if os.path.exists(started) else None
+        path = tools("slow-build", good_make % ("sleep 3", ""))
+        base = {k: v for k, v in os.environ.items() if not k.startswith((ENV + "_", "XDG_", "GIT_"))}
+        base.update(HOME=home, PATH=path, GIT_CONFIG_GLOBAL=gitconfig, GIT_CONFIG_NOSYSTEM="1", XDG_DATA_HOME=os.path.join(home, "data"),
+                    XDG_CONFIG_HOME=os.path.join(home, "config"), TMPDIR=tmp, **{f"{ENV}_COMMIT": unpinned})
+        with open(os.path.join(REPO, "install.sh")) as stdin:
+            running = subprocess.Popen(["bash", "-s", "--", "--no-restart", "--build"], stdin=stdin, env=base, cwd=home,
+                                       stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, start_new_session=True)
+        deadline = time.time() + 60
+        while not os.path.exists(started) and time.time() < deadline:
+            time.sleep(0.1)
+        assert os.path.exists(started), "the build did not start"
+        # A second install of the same folder meanwhile is turned away at once.
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": pinned})
+        assert done.returncode != 0 and "install lock" in done.stderr, (done.stdout, done.stderr)
+        running.terminate()
+        time.sleep(0.5)
+        running.terminate()
+        out, err = running.communicate(timeout=60)
+        assert running.returncode == 143 and "as it was before" in err, (running.returncode, out, err)
+        time.sleep(4)  # anything still running would have written by now
+        assert as_it_was(noted), (os.listdir(os.path.join(code, "bin")), os.listdir(tmp))
+        print("ok: an installer stopped during the build clears up after the build has ended, and changes nothing")
+
+        # The installer replaces the folder as a whole, so one with anything
+        # of the person's own in it is refused before anything is fetched or
+        # built, however git was told to look at it: a file changed, a file
+        # added (also one git is set not to list, or to ignore), a change git
+        # was told to pass over, a commit of their own.
+        def refused(what):
+            done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": unpinned})
+            assert done.returncode != 0 and "left alone" in done.stderr and "Installing the backend" not in done.stdout, (what, done.stdout, done.stderr)
+            assert git(code, "rev-parse", "HEAD") == before[0] and not leftovers(), what
+
+        def edit(name, text="mine\n"):
+            with open(os.path.join(code, name), "a") as f:
+                f.write(text)
+
+        edit("manifest.json", "\n")
+        refused("a changed file")
+        git(code, "update-index", "--skip-worktree", "manifest.json")
+        refused("a changed file git was told to pass over")
+        git(code, "update-index", "--no-skip-worktree", "manifest.json")
+        git(code, "checkout", "--quiet", "--", "manifest.json")
+        edit("notes.txt")
+        refused("an added file")
+        git(code, "config", "status.showUntrackedFiles", "no")
+        refused("an added file git is set not to list")
+        git(code, "config", "--unset", "status.showUntrackedFiles")
+        os.remove(os.path.join(code, "notes.txt"))
+        edit(".env")
+        with open(os.path.join(code, ".git", "info", "exclude"), "a") as f:
+            f.write(".env\n")
+        refused("an added file an ignore rule of the person's covers")
+        assert open(os.path.join(code, ".env")).read() == "mine\n"
+        os.remove(os.path.join(code, ".env"))
+        git(code, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "--allow-empty", "-m", "mine")
+        refused_at = git(code, "rev-parse", "HEAD")
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": unpinned})
+        assert done.returncode != 0 and "left alone" in done.stderr and git(code, "rev-parse", "HEAD") == refused_at, done.stderr
+        git(code, "checkout", "--quiet", "--detach", before[0])
+        # ...also one that takes the installed commit's place (amended).
+        edit("manifest.json", "\n")
+        git(code, "-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "--quiet", "-a", "--amend", "-m", "mine")
+        refused_at = git(code, "rev-parse", "HEAD")
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": unpinned})
+        assert done.returncode != 0 and "left alone" in done.stderr and git(code, "rev-parse", "HEAD") == refused_at, done.stderr
+        git(code, "checkout", "--quiet", "--detach", before[0])
+        assert as_it_was(noted)
+        print("ok: a folder with anything of the person's own in it is not replaced")
+
+        # A folder left by an install that was killed is cleared by the next.
+        os.makedirs(os.path.join(os.path.dirname(code), f".{NAME}-install.killed00", "bin"))
+
+        # And one that works: the commit, the backend built from it and its
+        # note arrive together, and the plugin's own check accepts the build.
+        done, called = install(home, "--no-restart", "--build", PATH=tools("builds", good_make % ("", "")), **{f"{ENV}_COMMIT": unpinned})
+        assert done.returncode == 0, (done.stdout, done.stderr)
+        assert git(code, "rev-parse", "HEAD") == unpinned and open(os.path.join(code, "bin", NAME)).read() == "#!/bin/sh\necho built here\n"
+        assert open(note).read() == sha256(os.path.join(code, "bin", NAME)) + "\n"
+        assert sorted(os.listdir(os.path.join(code, "bin"))) == [".built-here", NAME] and not os.listdir(tmp) and not leftovers()
+        assert not os.path.exists(os.path.join(code, "target")) and git(code, "status", "--porcelain") == ""
+        check = subprocess.run(["bash", os.path.join(code, "scripts", "fetch-backend.sh"), "--check"], capture_output=True, text=True)
+        assert (check.returncode, check.stdout.strip()) == (10, f"{NAME}-backend: built-here"), (check.returncode, check.stdout, check.stderr)
+        # Back to the release: its backend, and no note.
+        done, called = install(home, "--no-restart", **{f"{ENV}_COMMIT": pinned})
+        assert done.returncode == 0 and git(code, "rev-parse", "HEAD") == pinned, (done.stdout, done.stderr)
+        assert sha256(os.path.join(code, "bin", NAME)) == before[1] and sorted(os.listdir(os.path.join(code, "bin"))) == [NAME]
+        print("ok: an update with --build installs the commit, its backend and its note together")
 
         # A checkout with a build of its own (make install's note beside the
         # backend), and no tools to build with: running ./install.sh there
@@ -263,7 +384,7 @@ def main():
         os.makedirs(bare)
         for tool in ("bash", "sh", "env", "git", "sed", "awk", "grep", "cut", "head", "tail", "sort", "cat", "dirname", "basename",
                      "sha256sum", "uname", "mktemp", "rm", "mkdir", "cp", "mv", "ln", "install", "tar", "readlink", "sleep",
-                     "seq", "stat", "rmdir", "flock", "cmp", "timeout", "curl", "printf", "pwd", "tr", "ls", "chmod", "test"):
+                     "seq", "stat", "rmdir", "flock", "realpath", "sync", "cmp", "timeout", "curl", "printf", "pwd", "tr", "ls", "chmod", "test"):
             found = shutil.which(tool)
             if found:
                 os.symlink(found, os.path.join(bare, tool))

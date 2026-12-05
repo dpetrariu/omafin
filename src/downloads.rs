@@ -1067,7 +1067,8 @@ pub async fn remove(app: &App, params: &Value) -> Result<Value> {
         // Episodes share their season folder, and a film's folder can have
         // gained someone's files: only the video, then its own metadata.
         for path in [entry.video(), PathBuf::from(&entry.meta)] {
-            if matches!(path.try_exists(), Ok(true)) {
+            // Metadata behind a link is not this download's: it stays.
+            if matches!(path.try_exists(), Ok(true)) && !(path == Path::new(&entry.meta) && behind_link(&path)) {
                 trashed.push(move_to_trash(&path).map_err(|e| Error::internal(format!("Could not move to the trash: {e}")))?);
             }
         }
@@ -1093,15 +1094,22 @@ fn only_ours(entry: &Entry, folder: &Path) -> bool {
 /// that Omafin did not write.
 fn tidy(app: &App, entry: &Entry) {
     let meta = PathBuf::from(&entry.meta);
+    // Only folders Omafin made: one reached through a link in the place of
+    // `.omafin`, or of a folder under it, is somebody else's and stays.
+    let remove_dir_all = |dir: &Path| {
+        if !behind_link(dir) {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    };
     if entry.card["type"] == "Episode" {
-        let _ = std::fs::remove_dir_all(&meta);
+        remove_dir_all(&meta);
         let series_id = entry.card["seriesId"].as_str().unwrap_or("");
         let others = app.downloads.entries.lock().unwrap().iter().any(|e| e.card["seriesId"].as_str() == Some(series_id));
         if !others && !entry.series_meta.is_empty() {
-            let _ = std::fs::remove_dir_all(&entry.series_meta);
+            remove_dir_all(Path::new(&entry.series_meta));
         }
     } else if entry.unfinished() {
-        let _ = std::fs::remove_dir_all(&meta);
+        remove_dir_all(&meta);
     }
     // Empty folders up to the download root.
     let stop = root(app);
@@ -1370,8 +1378,12 @@ async fn run(app: &Arc<App>, id: &str) {
         e.clone()
     });
     app.downloads.save();
-    if let Some(entry) = updated {
-        notify(app, &entry);
+    match updated {
+        Some(entry) => notify(app, &entry),
+        // Cancelled while it ran: cancelling tidied up then, but pictures
+        // were perhaps still arriving. Whatever way the transfer ended,
+        // nothing writes any more now, and what arrived late goes.
+        None => tidy(app, &entry),
     }
     // A finished download made folders the watch should cover.
     if let Some(tx) = app.downloads.rewatch.lock().unwrap().as_ref() {
@@ -1430,7 +1442,7 @@ async fn transfer(app: &Arc<App>, entry: &Entry) -> Outcome {
         }
         Ok(Part::Foreign) if (entry.part_device, entry.part_inode) == (0, 0) => {
             return Outcome::Fail(format!(
-                "{} is there already, and nothing says this download wrote it (an earlier version of Omafin kept no note); it is left as it is. Remove it to download again",
+                "{} is there already and nothing on record says this download wrote it, so it is left as it is. Remove it to download again",
                 part.display()
             ));
         }
@@ -1736,10 +1748,14 @@ fn open_part(entry: &Entry) -> std::io::Result<Part> {
             let id = file_id(&meta);
             if id == known {
                 Ok(Part::Ours(file, meta.len()))
-            } else if known != (0, 0) && id.1 == known.1 {
+            } else if (known != (0, 0) && id.1 == known.1) || (known == (0, 0) && meta.len() == 0) {
                 // A device number does not outlive a restart on every
                 // filesystem (btrfs subvolumes, USB drives); the file's own
-                // number on its drive does.
+                // number on its drive does. And where nothing was noted,
+                // an empty file is the one reserved a moment before its note
+                // would have been saved: it is taken. (With a note, an empty
+                // file that is not the noted one may be another Omafin's
+                // reservation on a shared drive, and is left.)
                 Ok(Part::Adopted(file, id, meta.len()))
             } else {
                 Ok(Part::Foreign)
@@ -1900,7 +1916,7 @@ async fn save_extra(app: &App, url: &str, path: &Path, budget: &mut u64) -> Resu
     let response = app.jellyfin.raw(url, &[]).await?;
     let bytes = crate::jellyfin::read_body(response, most, EXTRA_WITHIN).await?;
     *budget -= bytes.len() as u64;
-    crate::paths::write_private(path, &bytes)?;
+    save_private(path, &bytes)?;
     Ok(())
 }
 
@@ -1916,8 +1932,25 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
     if bytes.len() > ITEM_JSON_MAX {
         return Err(Error::new(error::SERVER, "The server's details for this are too large to keep"));
     }
-    crate::paths::write_private(path, &bytes)?;
+    save_private(path, &bytes)?;
     Ok(())
+}
+
+/// `.omafin` and what is under it are folders of Omafin's own making. A link
+/// (or anything but a folder) in the place of `meta`, or of a folder above it
+/// up to `.omafin`, in a download folder others can write to, would send the
+/// pictures, and later the tidying up, somewhere else.
+fn behind_link(meta: &Path) -> bool {
+    let top = meta.ancestors().position(|d| d.file_name().and_then(|n| n.to_str()) == Some(".omafin"));
+    meta.ancestors().take(top.map_or(1, |i| i + 1)).any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_dir()))
+}
+
+/// Write a file of a download's metadata: into a folder that is Omafin's own
+/// all the way up to `.omafin` (checked for every file, the folders under
+/// the metadata folder included), private like the rest.
+fn save_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    private_dir(path.parent().unwrap_or(Path::new(".")))?;
+    crate::paths::write_private(path, bytes)
 }
 
 /// A metadata folder, and the `.omafin` folder holding it, open only to
@@ -1925,13 +1958,9 @@ fn write_json(path: &Path, value: &Value) -> Result<()> {
 /// it is not.
 fn private_dir(meta: &Path) -> std::io::Result<()> {
     use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::OpenOptionsExt;
     let top = meta.ancestors().position(|d| d.file_name().and_then(|n| n.to_str()) == Some(".omafin"));
-    // `.omafin` and what is under it are folders of Omafin's own making. A
-    // link in the place of one (in a download folder others can write to)
-    // would send the pictures, and later the tidying up, somewhere else.
-    let linked = |meta: &Path| {
-        meta.ancestors().take(top.map_or(1, |i| i + 1)).any(|d| std::fs::symlink_metadata(d).is_ok_and(|m| !m.file_type().is_dir()))
-    };
+    let linked = behind_link;
     if linked(meta) {
         return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, format!("{} is not a folder Omafin made", meta.display())));
     }
@@ -1942,9 +1971,11 @@ fn private_dir(meta: &Path) -> std::io::Result<()> {
     for dir in meta.ancestors().take(top.map_or(1, |i| i + 1)) {
         // Folders themselves, never what a link in their place points at,
         // and only when they are not private already.
-        let Ok(now) = std::fs::symlink_metadata(dir) else { continue };
-        if now.file_type().is_dir() && now.permissions().mode() & 0o777 != 0o700 {
-            std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+        // The folder is opened, never a link in its place, and it is the
+        // opened folder whose permissions change.
+        let Ok(folder) = std::fs::OpenOptions::new().read(true).custom_flags(libc::O_NOFOLLOW | libc::O_DIRECTORY).open(dir) else { continue };
+        if folder.metadata()?.permissions().mode() & 0o777 != 0o700 {
+            folder.set_permissions(std::fs::Permissions::from_mode(0o700))?;
         }
     }
     Ok(())
@@ -2113,6 +2144,16 @@ mod tests {
         tidy_metadata(&other.join(".omafin/S01E02 - Next").to_string_lossy());
         assert_eq!(std::fs::read(elsewhere.join("item.json")).unwrap(), record);
         assert_eq!(mode(&elsewhere), 0o755);
+        // Nothing is written through either link, or through one in the
+        // place of a folder under the metadata folder.
+        assert!(behind_link(&linked) && behind_link(&other.join(".omafin/S01E02 - Next")) && !behind_link(&meta));
+        assert!(save_private(&linked.join("poster.jpg"), b"x").is_err());
+        assert!(save_private(&other.join(".omafin/S01E02 - Next/poster.jpg"), b"x").is_err());
+        std::os::unix::fs::symlink(&elsewhere, meta.join("subtitles")).unwrap();
+        assert!(save_private(&meta.join("subtitles/1.en.vtt"), b"x").is_err());
+        save_private(&meta.join("people/a.jpg"), b"x").unwrap();
+        assert_eq!(mode(&meta.join("people")), 0o700);
+        assert_eq!(std::fs::read_dir(&elsewhere).unwrap().count(), 1);
     }
 
     #[test]
@@ -2211,6 +2252,11 @@ mod tests {
         assert!(matches!(open_part(&unnoted).unwrap(), Part::Foreign));
         remove_part(&unnoted);
         assert_eq!(std::fs::read(entry.part()).unwrap(), b"someone's partial file");
+        // ...unless it is empty: the file reserved a moment before its note
+        // was saved, with nothing in it to lose.
+        std::fs::write(entry.part(), b"").unwrap();
+        assert!(matches!(open_part(&unnoted).unwrap(), Part::Adopted(_, _, 0)));
+        std::fs::write(entry.part(), b"someone's partial file").unwrap();
         // A link under the name is not followed.
         std::fs::remove_file(entry.part()).unwrap();
         let elsewhere = dir.path().join("elsewhere");

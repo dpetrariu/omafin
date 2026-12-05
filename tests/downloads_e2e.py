@@ -456,6 +456,31 @@ def main():
             os.remove(part)
         print("ok: a partial file is resumed after a restart; one from before the update is left alone")
 
+        # A link put where the download's metadata folder was: cancelling
+        # tidies up Omafin's own folders, and removes nothing behind the link.
+        control(port, throttle=300_000)
+        b.call("downloads.add", {"id": EDGE})
+        wait_for("part of Edge", lambda: (entry(b, EDGE) or {}).get("bytes", 0) > 300_000, 20)
+        b.call("downloads.pause", {"id": EDGE})
+        wait_state(b, EDGE, "paused")
+        with open(listed) as f:
+            row = next(e for e in json.load(f) if e["id"] == EDGE)
+        meta = row["meta"]
+        assert os.path.isdir(meta) and "/.omafin" in meta + "/", meta
+        hidden = meta[:meta.index("/.omafin") + len("/.omafin")]
+        others = os.path.join(root, "someone-else")
+        inside = os.path.join(others, os.path.relpath(meta, hidden)) if meta != hidden else others
+        os.makedirs(inside)
+        with open(os.path.join(inside, "keep.txt"), "w") as f:
+            f.write("not Omafin's")
+        shutil.rmtree(hidden)
+        os.symlink(others, hidden)
+        b.call("downloads.cancel", {"id": EDGE})
+        assert open(os.path.join(inside, "keep.txt")).read() == "not Omafin's", "cancelling removed a folder behind a link"
+        os.remove(hidden)
+        control(port, throttle=0)
+        print("ok: cancelling removes nothing behind a link in the place of the metadata folder")
+
         print("downloads e2e: all passed")
     finally:
         b.stop()
